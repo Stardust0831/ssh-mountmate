@@ -5,6 +5,7 @@ bundle="${1:?macOS application bundle is required}"
 expected_icon="${2:-assets/ssh-mountmate-logo.icns}"
 icon_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$bundle/Contents/Info.plist")"
 test "$icon_name" = 'ssh-mountmate-logo.icns'
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$bundle/Contents/Info.plist")" = 'ssh-mountmate'
 resource="$bundle/Contents/Resources/$icon_name"
 test -s "$resource"
 cmp "$expected_icon" "$resource"

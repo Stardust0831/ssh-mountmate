@@ -11,6 +11,13 @@ mountmate-core = { path = "../mountmate-core" }
 notify-rust.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-lite = "2"
+gio = "0.18"
+tokio = { workspace = true, features = ["time", "macros"] }
+uuid.workspace = true
+zbus.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
@@ -23,14 +30,17 @@ objc2-app-kit = { workspace = true, features = [
     "NSProgressIndicator",
     "NSResponder",
     "NSView",
+    "NSWorkspace",
 ] }
-objc2-foundation = { workspace = true, features = ["NSGeometry", "NSString"] }
+objc2-foundation = { workspace = true, features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSGeometry", "NSNotification", "NSString"] }
 plist.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_UI_Shell",
 ] }

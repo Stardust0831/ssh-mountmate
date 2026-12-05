@@ -46,6 +46,7 @@ pub enum AppCommand {
     Mount { id: String },
     Unmount { id: String },
     Open { id: String },
+    OpenSaiDirectory(crate::sai_directory::SaiDirectory),
     RefreshPath { path: String },
     Refresh { id: String, relative_dir: String },
     MountAll,
@@ -85,7 +86,7 @@ pub enum AppCommandError {
 
 pub struct InstanceLock {
     #[cfg(not(windows))]
-    _file: File,
+    file: File,
     #[cfg(windows)]
     mutex: HANDLE,
 }
@@ -125,13 +126,21 @@ impl InstanceLock {
                 .write(true)
                 .open(path)?;
             match file.try_lock_exclusive() {
-                Ok(()) => Ok(Self { _file: file }),
+                Ok(()) => Ok(Self { file }),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     Err(AppCommandError::AlreadyRunning)
                 }
                 Err(error) => Err(error.into()),
             }
         }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the open file description.
+        let _ = FileExt::unlock(&self.file);
     }
 }
 
@@ -575,7 +584,10 @@ fn read_message_with_deadline<T: for<'de> Deserialize<'de>>(
             return Err(AppCommandError::InvalidState("invalid command size".into()));
         }
         let read_capacity = buffer.len().min(capacity);
-        let read = stream.read(&mut buffer[..read_capacity])?;
+        let read = match stream.read(&mut buffer[..read_capacity]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if read == 0 {
             return Err(AppCommandError::InvalidState("incomplete command".into()));
         }
@@ -684,11 +696,19 @@ mod tests {
         })
         .unwrap();
 
-        send_command(&state, &AppCommand::ShowTransfers, Duration::from_secs(1)).unwrap();
-        assert_eq!(
-            received.lock().unwrap().as_slice(),
-            &[AppCommand::ShowTransfers]
-        );
+        let directory = crate::sai_directory::SaiDirectory::from_uri(&format!(
+            "ssh-mountmate://open?site=example&root={}&subpath=results",
+            "a".repeat(64)
+        ))
+        .unwrap();
+        let commands = [
+            AppCommand::ShowTransfers,
+            AppCommand::OpenSaiDirectory(directory),
+        ];
+        for command in &commands {
+            send_command(&state, command, Duration::from_secs(1)).unwrap();
+        }
+        assert_eq!(received.lock().unwrap().as_slice(), &commands);
         drop(server);
         assert!(!state.exists());
     }

@@ -145,21 +145,101 @@ pub fn system_mountpoint_ready(path: &Path) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let expected = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
-            return unix_device_changed(path);
-        };
-        mountinfo.lines().any(|line| {
-            line.split_whitespace()
-                .nth(4)
-                .map(decode_mountinfo_path)
-                .is_some_and(|candidate| candidate == expected || candidate == path)
-        })
+        linux_mountpoint_in_table(path).unwrap_or_else(|| unix_device_changed(path))
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_mount_status(path).is_some_and(|status| status & libc::DIR_MNTSTATUS_MNTPOINT != 0)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         unix_device_changed(path)
     }
+}
+
+/// A failed readiness probe is not evidence that it is safe to stop a mounting process.
+pub(crate) fn system_mountpoint_absent(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(drive) = windows_drive(&path.to_string_lossy()) {
+            return windows_drive_occupancy().is_ok_and(|mask| !drive_is_occupied(mask, drive));
+        }
+        matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_mount_status(path) == Some(0)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = match path.canonicalize() {
+            Ok(target) => target,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            linux_mountpoint_in_table(&target) == Some(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = target;
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mount_status(path: &Path) -> Option<u32> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::AsRawFd;
+
+    let directory = match open(
+        path,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(directory) => directory,
+        Err(rustix::io::Errno::NOENT) => return Some(0),
+        Err(_) => return None,
+    };
+    // Darwin reports this bit on the directory vnode, including across APFS firmlinks.
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: 0,
+        dirattr: libc::ATTR_DIR_MOUNTSTATUS,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // A single fixed-width directory attribute follows the result length.
+    let mut result = [0u32; 2];
+    let size = size_of_val(&result);
+    let rc = unsafe {
+        libc::fgetattrlist(
+            directory.as_raw_fd(),
+            (&raw mut attrs).cast(),
+            result.as_mut_ptr().cast(),
+            size,
+            0,
+        )
+    };
+    (rc == 0 && result[0] as usize == size).then_some(result[1])
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mountpoint_in_table(path: &Path) -> Option<bool> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    if table.is_empty() {
+        return None;
+    }
+    for line in table.lines() {
+        if decode_mountinfo_path(line.split_whitespace().nth(4)?) == path {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -173,7 +253,7 @@ fn decode_mountinfo_path(value: &str) -> PathBuf {
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn unix_device_changed(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
@@ -823,6 +903,21 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_distinguishes_a_volume_root_from_a_directory_on_the_data_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(system_mountpoint_absent(temp.path()));
+        assert!(!system_mountpoint_ready(temp.path()));
+        assert!(system_mountpoint_absent(&temp.path().join("unused")));
+        assert!(system_mountpoint_ready(Path::new("/")));
+        assert!(!system_mountpoint_absent(Path::new("/")));
+
+        let file = temp.path().join("file");
+        std::fs::write(&file, []).unwrap();
+        assert!(!system_mountpoint_absent(&file));
+    }
 
     #[derive(Default)]
     struct FakeProbe {

@@ -48,6 +48,7 @@ use mountmate_core::paths::AppPaths;
 use mountmate_core::plink_binary::resolve_plink;
 use mountmate_core::process::MountStatus;
 use mountmate_core::rclone_binary::resolve_rclone;
+use mountmate_core::sai_directory::SaiDirectory;
 use mountmate_core::service::{MountService, ServiceError};
 use mountmate_core::ssh::{default_ssh_config_path, remove_managed_ssh_server};
 use mountmate_core::storage;
@@ -94,6 +95,8 @@ mod read_only;
 use mount_feedback::TransferProgressHistory;
 use mount_feedback::{FeedbackRequest, MountFeedbacks, transfer_is_active};
 use navigation::{Navigation, Screen};
+mod sai_directory_flow;
+mod sai_directory_open;
 mod sai_setup;
 mod transfer_center;
 mod tray;
@@ -136,10 +139,12 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
         #[cfg(windows)]
-        if std::env::args()
-            .nth(1)
-            .is_none_or(|arg| matches!(arg.as_str(), "--show-main" | "--show-transfers"))
-        {
+        if std::env::args().nth(1).is_none_or(|arg| {
+            matches!(arg.as_str(), "--show-main" | "--show-transfers")
+                || arg
+                    .split_once(':')
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("ssh-mountmate"))
+        }) {
             rfd::MessageDialog::new()
                 .set_title(APP_NAME)
                 .set_description(&error)
@@ -293,7 +298,10 @@ fn run() -> Result<(), String> {
             let running = running_instance(&paths.app_command_state())
                 .map_err(|error| format!("Could not verify the running instance: {error}"))?;
             let gui_launch = matches!(&action, LaunchAction::Gui { .. });
-            if gui_launch && !same_instance_build(&running, &current_executable, VERSION) {
+            if gui_launch
+                && !matches!(&command, AppCommand::OpenSaiDirectory(_))
+                && !same_instance_build(&running, &current_executable, VERSION)
+            {
                 let version = if running.version.is_empty() {
                     "unknown / 未知"
                 } else {
@@ -371,6 +379,16 @@ fn run() -> Result<(), String> {
                 ));
             }
             let (command_sender, command_receiver) = async_channel::unbounded();
+            #[cfg(target_os = "macos")]
+            let _url_handler = {
+                let sender = command_sender.clone();
+                mountmate_platform::install_url_handler(move |raw| {
+                    if let Ok(directory) = SaiDirectory::from_uri(raw) {
+                        let _ = sender.try_send(AppCommand::OpenSaiDirectory(directory));
+                    }
+                })
+                .map_err(|error| error.to_string())?
+            };
             let command_server = Arc::new(
                 AppCommandServer::start_with_version(
                     paths.app_command_state(),
@@ -577,7 +595,7 @@ fn run_headless(paths: &AppPaths, command: AppCommand) -> Result<(), String> {
                 Ok(())
             }
         })?,
-        AppCommand::ShowMain | AppCommand::ShowTransfers => {
+        AppCommand::ShowMain | AppCommand::ShowTransfers | AppCommand::OpenSaiDirectory(_) => {
             return Err("a window command requires the GUI".into());
         }
         AppCommand::ExitForReplacement => {
@@ -700,6 +718,7 @@ struct App {
     popup_close_notice_shown: bool,
     navigation: Navigation,
     editor: ConnectionEditor,
+    directory_link: sai_directory_flow::State,
     settings_draft: Option<SettingsDraft>,
     log_view: Option<MountLogView>,
     log_window: Option<window::Id>,
@@ -1213,6 +1232,7 @@ enum UnmountChoice {
 enum Message {
     ProgramLog(program_log::Message),
     AppCommand(AppCommand),
+    DirectoryLink(sai_directory_flow::Message),
     TrayAction(TrayAction),
     TrayTick,
     UpdateProgressTick,
@@ -1806,6 +1826,7 @@ impl App {
             popup_close_notice_shown: false,
             navigation: Navigation::new(screen == Screen::TransferCenter),
             editor: ConnectionEditor::default(),
+            directory_link: sai_directory_flow::State::default(),
             settings_draft: None,
             log_view: None,
             log_window: None,
@@ -1851,6 +1872,9 @@ impl App {
         ];
         if screen == Screen::TransferCenter {
             tasks.push(app.transfer_task());
+        }
+        if let AppCommand::OpenSaiDirectory(directory) = initial_command {
+            tasks.push(app.open_sai_directory(directory));
         }
         #[cfg(windows)]
         if app.paths.config_dir == AppPaths::legacy_windows().config_dir {
@@ -1950,7 +1974,10 @@ impl App {
         }
         self.sync_tray();
         self.program_log.set_locale(self.locale());
-        task
+        let resumed = self
+            .directory_link
+            .follow_editor(&self.editor.sai, &self.paths);
+        Task::batch([task, resumed.map(Message::DirectoryLink)])
     }
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
@@ -1983,6 +2010,21 @@ impl App {
             Message::AppCommand(command) => {
                 diagnostic_trace(&format!("app received {command:?}"));
                 return self.handle_app_command(command);
+            }
+            Message::DirectoryLink(message) => {
+                if self.directory_link.signing_out(&message) {
+                    self.editor.sai.reset();
+                }
+                if sai_directory_flow::State::cleanup_failed(&message) {
+                    self.status = self
+                        .program_log
+                        .error(sai_directory_open::OpenError::Cleanup.message(locale));
+                }
+                let task = self.directory_link.update(message, &self.paths, locale);
+                if self.directory_link.ready_to_exit() {
+                    return iced::exit();
+                }
+                return task.map(Message::DirectoryLink);
             }
             Message::TrayAction(action) => return self.handle_tray_action(action),
             Message::InteractiveTick => return self.poll_interactive_terminals(),
@@ -2483,7 +2525,7 @@ impl App {
             Message::ExitDecision(confirmed) => {
                 self.exit_confirmation_open = false;
                 if confirmed {
-                    return iced::exit();
+                    return self.finish_exit();
                 }
             }
             Message::WindowClosed(id) if id == self.main_window => {
@@ -2491,7 +2533,7 @@ impl App {
                 self.main_window_ready = false;
                 self.main_window_opening = false;
                 if self.tray.is_none() {
-                    return iced::exit();
+                    return self.finish_exit();
                 }
             }
             Message::WindowClosed(id) => {
@@ -3280,6 +3322,19 @@ impl App {
                     && let Some(draft) = &mut self.editor.draft
                     && draft.source == ConnectionSource::SaiCluster
                 {
+                    if matches!(
+                        &message,
+                        sai_setup::Message::Start
+                            | sai_setup::Message::ChooseDirectories
+                            | sai_setup::Message::Restart
+                            | sai_setup::Message::Cancel
+                    ) {
+                        self.directory_link.forget();
+                    }
+                    let authorized = match &message {
+                        sai_setup::Message::Authorized(id, Ok(_)) => Some(*id),
+                        _ => None,
+                    };
                     let previous = self.editor.sai.feedback(locale);
                     let cancelled = matches!(message, sai_setup::Message::Cancel);
                     let directory_only = self.editor.sai.directory_only();
@@ -3287,6 +3342,11 @@ impl App {
                         self.editor
                             .sai
                             .update(message, &self.paths.data_dir, locale, draft);
+                    if let Some(session) =
+                        authorized.and_then(|id| self.editor.sai.authorized_session(id))
+                    {
+                        self.directory_link.remember(session);
+                    }
                     match configured {
                         Some(sai_setup::Outcome::Configured(configured)) if can_configure => {
                             configured.apply_to(draft)
@@ -4715,6 +4775,7 @@ impl App {
     fn handle_app_command(&mut self, command: AppCommand) -> Task<Message> {
         match command {
             AppCommand::ShowMain => self.show_main_window(),
+            AppCommand::OpenSaiDirectory(directory) => self.open_sai_directory(directory),
             AppCommand::ShowTransfers => {
                 let transfers = self.open_transfer_center();
                 Task::batch([self.show_main_window(), transfers])
@@ -4867,6 +4928,22 @@ impl App {
         self.pending_commands.remove(position)
     }
 
+    fn open_sai_directory(&mut self, directory: SaiDirectory) -> Task<Message> {
+        let open =
+            self.directory_link
+                .begin(directory, &self.paths, self.editor.sai.pending_login());
+        Task::batch([self.show_main_window(), open.map(Message::DirectoryLink)])
+    }
+
+    fn finish_exit(&mut self) -> Task<Message> {
+        self.editor.sai.reset();
+        if self.directory_link.request_exit() {
+            iced::exit()
+        } else {
+            Task::none()
+        }
+    }
+
     fn activate_main_window(&self) -> Task<Message> {
         window::minimize(self.main_window, false).chain(window::gain_focus(self.main_window))
     }
@@ -4914,7 +4991,7 @@ impl App {
             .filter(|session| interactive_terminal_is_live(session.lifecycle))
             .count();
         if active == 0 && unknown == 0 && interactive_sessions == 0 {
-            return iced::exit();
+            return self.finish_exit();
         }
         self.exit_confirmation_open = true;
         let description = self
@@ -5642,7 +5719,7 @@ impl App {
                     Locale::English => "Restarting into the verified update...".into(),
                     Locale::Chinese => "正在重启并应用已验证更新...".into(),
                 });
-                iced::exit()
+                self.finish_exit()
             }
             Err(error) => {
                 self.update_error = Some(error.to_string());
@@ -6697,6 +6774,16 @@ impl App {
     }
 
     fn screen_view(&self) -> Element<'_, Message> {
+        if let Some(view) = self.directory_link.view(self.locale()) {
+            if self.directory_link.editor_login().is_some() {
+                return column![view.map(Message::DirectoryLink), self.navigation_view()].into();
+            }
+            return view.map(Message::DirectoryLink);
+        }
+        self.navigation_view()
+    }
+
+    fn navigation_view(&self) -> Element<'_, Message> {
         match self.navigation.current() {
             Screen::Connections => self.main_view(),
             Screen::TransferCenter => self.transfer_center_view(),

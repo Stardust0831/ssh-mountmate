@@ -96,6 +96,31 @@ pub enum Outcome {
     Configured(ConfiguredConnection),
     Directories(DirectorySelection),
 }
+
+pub(crate) async fn start_device_login(
+    directory_only: bool,
+) -> Result<Box<(Client, Login)>, Error> {
+    let client = Client::discover().await?;
+    let login = if directory_only {
+        client.start_directory_login().await?
+    } else {
+        client.start_login().await?
+    };
+    Ok(Box::new((client, login)))
+}
+
+pub(crate) async fn finish_device_login(
+    client: Client,
+    login: Login,
+) -> Result<Arc<Session>, Error> {
+    client.finish_login(&login).await.map(Arc::new)
+}
+
+pub(crate) async fn open_login_page(url: String) -> bool {
+    tokio::task::spawn_blocking(move || mountmate_platform::open_browser(&url))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
 #[derive(Default)]
 pub struct State {
     generation: u64,
@@ -122,6 +147,15 @@ pub struct State {
     directory_target: Option<ConnectionTarget>,
 }
 impl State {
+    pub(crate) fn pending_login(&self) -> Option<u64> {
+        (self.pending && self.session.is_none()).then_some(self.generation)
+    }
+
+    pub(crate) fn authorized_session(&self, generation: u64) -> Option<Arc<Session>> {
+        self.session
+            .clone()
+            .filter(|_| self.generation == generation)
+    }
     pub fn reset(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -352,18 +386,9 @@ impl State {
                 self.pending = true;
                 let generation = self.generation;
                 let directories_only = self.directory_only();
-                let task = Task::perform(
-                    async move {
-                        let client = Client::discover().await?;
-                        let login = if directories_only {
-                            client.start_directory_login().await?
-                        } else {
-                            client.start_login().await?
-                        };
-                        Ok(Box::new((client, login)))
-                    },
-                    move |result| Message::LoginStarted(generation, result),
-                );
+                let task = Task::perform(start_device_login(directories_only), move |result| {
+                    Message::LoginStarted(generation, result)
+                });
                 return (self.track(task), None);
             }
             Message::Cancel => self.reset(),
@@ -373,10 +398,10 @@ impl State {
                         let (client, login) = *started;
                         let open_browser = self.open_browser(login.verification_url());
                         self.login = Some(login.clone());
-                        let task = Task::perform(
-                            async move { client.finish_login(&login).await.map(Arc::new) },
-                            move |result| Message::Authorized(generation, result),
-                        );
+                        let task =
+                            Task::perform(finish_device_login(client, login), move |result| {
+                                Message::Authorized(generation, result)
+                            });
                         return (Task::batch([self.track(task), open_browser]), None);
                     }
                     Err(error) => {
@@ -644,14 +669,9 @@ impl State {
     fn open_browser(&self, url: &str) -> Task<Message> {
         let url = url.to_owned();
         let generation = self.generation;
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || mountmate_platform::open_browser(&url))
-                    .await
-                    .is_ok_and(|result| result.is_ok())
-            },
-            move |ok| Message::BrowserOpened(generation, ok),
-        )
+        Task::perform(open_login_page(url), move |ok| {
+            Message::BrowserOpened(generation, ok)
+        })
     }
     pub fn view(&self, locale: Locale) -> Element<'_, Message> {
         let tr = |en, zh| match locale {
@@ -972,7 +992,7 @@ fn directory_error_text(error: Error, locale: Locale) -> String {
     };
     if locale == Locale::English { en } else { zh }.into()
 }
-fn error_text(error: Error, locale: Locale) -> String {
+pub(crate) fn error_text(error: Error, locale: Locale) -> String {
     if locale == Locale::English {
         return error.to_string();
     }
@@ -985,6 +1005,7 @@ fn error_text(error: Error, locale: Locale) -> String {
         Error::Expired => "SAI 授权已过期，请重新登录。",
         Error::Forbidden => "此账号无法执行该操作，请在 SAI 控制台检查 SSH 接入权限。",
         Error::KeyStorage => "无法安全创建或读取本机 SSH 密钥，请检查应用数据目录权限。",
+        Error::KeyNotConfigured => "此设备尚未为该站点配置 SAI 密钥。",
         Error::SyncPending => "公钥仍在同步，请重试。重试会使用原来的本机密钥。",
         Error::VerificationPending => "仍需在浏览器确认此连接，请重试。重试会使用原来的本机密钥。",
         Error::SyncFailed => "服务未能将公钥应用到站点，请在 SAI 控制台检查。",

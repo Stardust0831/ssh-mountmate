@@ -10,6 +10,15 @@
     <string>SSHMountMate</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.stardust0831.ssh-mountmate</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>io.github.stardust0831.ssh-mountmate</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>ssh-mountmate</string></array>
+        </dict>
+    </array>
     <key>CFBundleIconFile</key>
     <string>ssh-mountmate-logo.icns</string>
     <key>CFBundleInfoDictionaryVersion</key>

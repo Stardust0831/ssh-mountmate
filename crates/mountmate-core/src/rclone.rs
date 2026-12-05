@@ -1,18 +1,22 @@
 use std::borrow::Cow;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use configparser::ini::{Ini, WriteOptions};
+use sha2::{Digest, Sha256};
+use ssh_key::{HashAlg, PrivateKey};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::host_key::trusted_host_key_algorithms;
 use crate::model::{AuthMethod, ConnectionMethod};
 use crate::paths::AppPaths;
 use crate::ssh::{
-    ResolvedSshConfig, known_hosts_file_has_binding, known_hosts_marker, readable_file,
-    validate_host_alias,
+    ResolvedSshConfig, known_hosts_file_has_binding, known_hosts_line_matches, known_hosts_marker,
+    readable_file, validate_host_alias,
 };
 use crate::storage::{FileLock, StorageError, atomic_write};
 use crate::{MountBackend, ServerConfig, Settings};
@@ -41,6 +45,81 @@ pub enum RcloneConfigError {
 pub struct RcloneRemote {
     pub name: String,
     pub options: Vec<(String, String)>,
+}
+
+/// The rclone configuration of one native, key-authenticated directory mount.
+/// Its digest namespaces VFS data across accounts, roots, host keys and access modes.
+pub(crate) struct DirectoryMountConfig {
+    pub content: String,
+    pub cache_key: String,
+    pub read_only: bool,
+}
+
+impl DirectoryMountConfig {
+    pub fn new(
+        server: &ServerConfig,
+        known_hosts: &Path,
+        read_only: bool,
+    ) -> Result<Self, RcloneConfigError> {
+        let mut remote = RcloneRemote::for_server(server, None, Some(known_hosts), cfg!(windows))?;
+        // The SFTP backend otherwise stats through remote symlinks, losing
+        // the distinction that the local directory-only opener relies on.
+        remote.options.push(("skip_links".into(), "true".into()));
+        let mut ini = Ini::new_cs();
+        for (key, value) in &remote.options {
+            validate_scalar(value, "rclone option value")?;
+            ini.set(&remote.name, key, Some(value.clone()));
+        }
+        let content = ini.writes();
+        let marker = known_hosts_marker(&server.host, &server.port);
+        let trust = fs::read_to_string(known_hosts).map_err(|source| StorageError::Io {
+            path: known_hosts.into(),
+            source,
+        })?;
+        let mut keys: Vec<_> = trust
+            .lines()
+            .filter(|line| known_hosts_line_matches(line, &marker))
+            .collect();
+        keys.sort_unstable();
+        let fingerprint = managed_key_fingerprint(Path::new(&server.key_file))?;
+        let mut digest = Sha256::new();
+        for item in [content.as_str(), &server.remote_path, &fingerprint]
+            .into_iter()
+            .chain(keys)
+        {
+            digest.update(item.as_bytes());
+            digest.update([0]);
+        }
+        digest.update([u8::from(read_only)]);
+        let cache_key = format!("sai-{:x}", digest.finalize());
+        Ok(Self {
+            content,
+            cache_key,
+            read_only,
+        })
+    }
+}
+
+fn managed_key_fingerprint(path: &Path) -> Result<String, RcloneConfigError> {
+    let invalid = || RcloneConfigError::InvalidValue {
+        field: "enrolled SSH key",
+    };
+    const MAX_KEY: u64 = 16 * 1024;
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_KEY) {
+        return Err(invalid());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_KEY + 1).read_to_end(&mut bytes))
+        .map_err(|_| invalid())?;
+    if bytes.len() as u64 > MAX_KEY {
+        return Err(invalid());
+    }
+    let key = PrivateKey::from_openssh(bytes.as_slice()).map_err(|_| invalid())?;
+    if !key.algorithm().is_ed25519() || key.is_encrypted() {
+        return Err(invalid());
+    }
+    Ok(key.public_key().fingerprint(HashAlg::Sha256).to_string())
 }
 
 impl RcloneRemote {
@@ -452,6 +531,10 @@ impl MountPlatform {
 
 impl MountCommand<'_> {
     pub fn build(&self) -> Vec<String> {
+        self.build_with_volume(self.server.display_name())
+    }
+
+    pub(crate) fn build_with_volume(&self, volume: &str) -> Vec<String> {
         let cache_mode = self.server.effective_cache_mode(self.settings);
         let backend = self
             .platform
@@ -478,7 +561,7 @@ impl MountCommand<'_> {
             "--log-file".into(),
             self.log_path.display().to_string(),
             "--volname".into(),
-            self.server.display_name().into(),
+            volume.into(),
             "--vfs-cache-mode".into(),
             cache_mode.into(),
             "--transfers".into(),

@@ -3179,6 +3179,8 @@ dependencies = [
  "fs2",
  "glob",
  "keyring",
+ "libc",
+ "percent-encoding",
  "rand_core 0.6.4",
  "reqwest",
  "ring",
@@ -3204,6 +3206,8 @@ dependencies = [
 name = "mountmate-platform"
 version = "0.7.0-beta.1"
 dependencies = [
+ "futures-lite",
+ "gio",
  "mountmate-core",
  "notify-rust",
  "objc2 0.6.4",
@@ -3212,9 +3216,12 @@ dependencies = [
  "plist",
  "tempfile",
  "thiserror 2.0.18",
+ "tokio",
+ "uuid",
  "windows 0.61.3",
  "windows-registry",
  "windows-sys 0.61.2",
+ "zbus 5.17.0",
 ]
 
 [[package]]

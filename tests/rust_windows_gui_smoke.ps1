@@ -111,6 +111,10 @@ try {
   Wait-Until { [SSHMountMateWindowTest]::FindMainWindow($gui.Id) -ne [IntPtr]::Zero }
   $initialWindow = [SSHMountMateWindowTest]::FindMainWindow($gui.Id)
   Wait-Until { Trace-Contains 'tray initialized' }
+  $scheme = Get-Item -LiteralPath 'HKCU:\Software\Classes\ssh-mountmate'
+  if ('URL Protocol' -notin $scheme.GetValueNames()) { throw 'Missing URL protocol registration' }
+  $urlCommand = (Get-Item -LiteralPath 'HKCU:\Software\Classes\ssh-mountmate\shell\open\command').GetValue('')
+  if ($urlCommand -ne ('"{0}" "%1"' -f $binary)) { throw 'Unexpected URL protocol command' }
   Wait-Until { Trace-Contains 'taskbar progress updated: Normal { completed: 1, total: 2 }' }
   Wait-Until { Trace-Contains 'native notification submitted' }
 

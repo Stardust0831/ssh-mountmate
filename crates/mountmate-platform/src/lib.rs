@@ -5,6 +5,8 @@ use thiserror::Error;
 
 mod browser;
 pub use browser::open_browser;
+mod mounted_directory;
+pub use mounted_directory::{DirectoryDispatch, open_mounted_directory};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalProgressState {
@@ -55,17 +57,52 @@ pub trait PlatformIntegration: Send + Sync {
 
 pub struct Platform;
 
+#[cfg(target_os = "macos")]
+mod macos_urls;
+#[cfg(target_os = "macos")]
+pub use macos_urls::install_url_handler;
+
 /// Stable desktop identity shared by launchers, windows, and notifications.
 pub const APPLICATION_ID: &str = "io.github.stardust0831.ssh-mountmate";
 
 /// Register the portable executable and its icon for the current Linux user.
 #[cfg(target_os = "linux")]
 pub fn ensure_application_identity(executable: &Path) -> Result<(), PlatformError> {
-    install_linux_application_identity(&linux_data_home()?, executable)
+    use gio::prelude::AppInfoExt;
+
+    let data_home = linux_data_home()?;
+    install_linux_application_identity(&data_home, executable)?;
+    if gio::AppInfo::default_for_uri_scheme("ssh-mountmate").is_none() {
+        let launcher = data_home.join(format!("applications/{APPLICATION_ID}.desktop"));
+        let app = gio::DesktopAppInfo::from_filename(launcher).ok_or_else(|| {
+            PlatformError::Failed("could not load the application launcher".into())
+        })?;
+        app.set_as_default_for_type("x-scheme-handler/ssh-mountmate")
+            .map_err(|error| PlatformError::Failed(error.to_string()))?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 pub fn ensure_application_identity(executable: &Path) -> Result<(), PlatformError> {
+    // Portable packages have no installer. Reopening the installed executable
+    // also repairs its per-user registration after a move or update.
+    let executable_path = executable
+        .to_str()
+        .filter(|_| executable.is_absolute())
+        .ok_or_else(|| {
+            PlatformError::Failed("application executable path must be absolute Unicode".into())
+        })?;
+    let command = format!(r#""{executable_path}" "%1""#);
+    let scheme = windows_registry::CURRENT_USER
+        .create(r"Software\Classes\ssh-mountmate")
+        .map_err(|error| PlatformError::Failed(error.to_string()))?;
+    scheme
+        .set_string("", "URL:SSH MountMate")
+        .and_then(|()| scheme.set_string("URL Protocol", ""))
+        .and_then(|()| scheme.create(r"shell\open\command"))
+        .and_then(|key| key.set_string("", command))
+        .map_err(|error| PlatformError::Failed(error.to_string()))?;
     // A versioned update changes the executable path. Refresh a previously
     // enabled Explorer menu without enabling it for users who never opted in.
     if EXPLORER_MENU_ENTRIES.iter().any(|entry| {
@@ -104,7 +141,7 @@ fn install_linux_application_identity(
         })?;
     let command = desktop_exec_command(executable);
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=SSH MountMate\nComment=Mount and manage remote SSH storage\nExec={command}\nIcon={APPLICATION_ID}\nStartupWMClass={APPLICATION_ID}\nTerminal=false\nCategories=Network;FileTransfer;\n"
+        "[Desktop Entry]\nType=Application\nName=SSH MountMate\nComment=Mount and manage remote SSH storage\nExec={command} %u\nIcon={APPLICATION_ID}\nStartupWMClass={APPLICATION_ID}\nTerminal=false\nCategories=Network;FileTransfer;\nMimeType=x-scheme-handler/ssh-mountmate;\n"
     );
     // Install the icon first so the new launcher can resolve it immediately.
     write_if_changed(
@@ -1245,7 +1282,8 @@ mod tests {
         let moved = temp.path().join("Moved here/SSHMountMate");
         install_linux_application_identity(&data_home, &moved).unwrap();
         let content = std::fs::read_to_string(&launcher).unwrap();
-        assert!(content.contains(&format!("\nExec=\"{}\"\n", moved.display())));
+        assert!(content.contains(&format!("\nExec=\"{}\" %u\n", moved.display())));
+        assert!(content.contains("\nMimeType=x-scheme-handler/ssh-mountmate;\n"));
         assert!(!content.contains(executable.to_str().unwrap()));
         assert_eq!(std::fs::metadata(&icon).unwrap().ino(), icon_metadata.ino());
     }
@@ -1297,8 +1335,25 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            std::fs::read_to_string(launched).unwrap(),
+            std::fs::read_to_string(&launched).unwrap(),
             format!("{}\n", executable.display())
+        );
+        let uri = "ssh-mountmate://open?site=example&root=sample&subpath=Data%20%E6%A0%B7%E6%9C%AC";
+        let output = Command::new("gio")
+            .args(["launch"])
+            .arg(&launcher)
+            .arg(uri)
+            .env("MOUNTMATE_LAUNCH_RESULT", &launched)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(launched).unwrap(),
+            format!("{}\n{uri}\n", executable.display())
         );
     }
 }
