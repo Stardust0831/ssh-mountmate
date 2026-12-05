@@ -1,10 +1,15 @@
 use iced::widget::{Space, column, container, progress_bar, row, text};
-use iced::{Center, Element, Fill};
+use iced::{Center, Element, Fill, Length};
 use mountmate_core::ServerConfig;
+use mountmate_core::connection::ConnectionSource;
 use mountmate_core::transfer::{TransferFile, TransferSnapshot};
 
 use super::i18n::{Locale, TextKey};
-use super::{Message, format_bytes, transfer_is_active, transfer_label};
+use super::mount_feedback::WritebackState;
+use super::ui::components::{hairline, sai_micro_badge};
+use super::ui::svg_icons::{Icon, IconTone, icon};
+use super::ui::theme::{self, ProgressTone};
+use super::{Message, format_bytes, transfer_label};
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct TransferTotals {
@@ -66,62 +71,122 @@ pub(crate) fn totals<'a>(
 
 pub(crate) fn connection_view<'a>(
     server: &'a ServerConfig,
-    snapshot: Option<&'a TransferSnapshot>,
-    error: Option<&'a String>,
+    state: WritebackState<'a>,
     locale: Locale,
 ) -> Element<'a, Message> {
-    let mut content = column![text(server.display_name()).size(21)].spacing(7);
-    if let Some(error) = error {
-        content = content
-            .push(text(locale.text(TextKey::TransferStateUnavailable)).size(14))
-            .push(text(error).size(12));
-    } else if let Some(snapshot) = snapshot {
-        content = content.push(text(transfer_label(locale, snapshot)).size(14));
-        if transfer_is_active(snapshot) {
-            content = content.push(progress_bar(0.0..=100.0, snapshot.percentage as f32));
+    let leading_mark: Element<'a, Message> =
+        if server.source == ConnectionSource::SaiCluster.as_str() {
+            sai_micro_badge()
+        } else {
+            icon(Icon::ServerStack, 16.0, IconTone::Accent)
+        };
+    let mut content = column![
+        row![
+            leading_mark,
+            text(server.display_name())
+                .size(15)
+                .font(theme::font_semibold()),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    ]
+    .spacing(8);
+    match state {
+        WritebackState::Unavailable(error) => {
+            content = content
+                .push(
+                    text(locale.text(TextKey::TransferStateUnavailable))
+                        .size(13)
+                        .style(theme::text_danger),
+                )
+                .push(text(error).size(12).style(theme::text_secondary));
         }
-        if snapshot.out_of_space {
+        WritebackState::Active(snapshot) => {
+            let tone = if snapshot.errors > 0 || snapshot.out_of_space {
+                ProgressTone::Danger
+            } else {
+                ProgressTone::Normal
+            };
             content = content.push(
-                text(match locale {
-                    Locale::English => "The local VFS cache is out of space",
-                    Locale::Chinese => "本地 VFS 缓存空间不足",
-                })
-                .size(13),
+                text(transfer_label(locale, snapshot, false))
+                    .size(13)
+                    .style(if tone == ProgressTone::Danger {
+                        theme::text_danger
+                    } else {
+                        theme::text_secondary
+                    }),
+            );
+            if snapshot.files.is_empty() && snapshot.queued_bytes > 0 {
+                content = content.push(
+                    progress_bar(0.0..=100.0, snapshot.percentage as f32)
+                        .girth(Length::Fixed(3.0))
+                        .style(move |t| theme::progress_thin(t, tone)),
+                );
+            }
+            if snapshot.out_of_space {
+                content = content.push(
+                    text(match locale {
+                        Locale::English => {
+                            "Local cache is full. Free disk space to continue writing back."
+                        }
+                        Locale::Chinese => "本地缓存空间不足，请清理磁盘空间后继续写回远端。",
+                    })
+                    .size(12)
+                    .style(theme::text_danger),
+                );
+            }
+            if snapshot.files.is_empty() {
+                content = content.push(
+                    text(match locale {
+                        Locale::English => "Writing file changes back to remote in the background…",
+                        Locale::Chinese => "正在后台将文件更改写回远端…",
+                    })
+                    .size(12)
+                    .style(theme::text_secondary),
+                );
+            }
+            for file in &snapshot.files {
+                content = content.push(hairline()).push(file_view(file, locale));
+            }
+        }
+        WritebackState::ConfirmedSynced(snapshot) => {
+            content = content.push(
+                text(transfer_label(locale, snapshot, true))
+                    .size(13)
+                    .style(theme::text_secondary),
             );
         }
-        if snapshot.files.is_empty() && transfer_is_active(snapshot) {
+        WritebackState::AwaitingConfirmation => {
             content = content.push(
-                text(match locale {
-                    Locale::English => {
-                        "rclone reports pending work but has not exposed per-file details"
-                    }
-                    Locale::Chinese => "rclone 报告仍有待处理任务，但尚未提供逐文件详情",
-                })
-                .size(12),
+                text(locale.text(TextKey::WaitingRemoteConfirmation))
+                    .size(13)
+                    .style(theme::text_secondary),
             );
         }
-        for file in &snapshot.files {
-            content = content.push(file_view(file, locale));
+        WritebackState::Checking => {
+            content = content.push(
+                text(locale.text(TextKey::CheckingTransferState))
+                    .size(13)
+                    .style(theme::text_secondary),
+            );
         }
-    } else {
-        content = content.push(text(locale.text(TextKey::CheckingTransferState)).size(14));
     }
     container(content)
-        .padding(14)
+        .padding([13, 16])
         .width(Fill)
-        .style(container::rounded_box)
+        .style(theme::card)
         .into()
 }
 
 fn file_view(file: &TransferFile, locale: Locale) -> Element<'_, Message> {
     let state = if file.uploading {
         match locale {
-            Locale::English => "Uploading",
-            Locale::Chinese => "上传中",
+            Locale::English => "Writing back",
+            Locale::Chinese => "写回中",
         }
     } else if file.tries > 0 {
         match locale {
-            Locale::English => "Queued for retry",
+            Locale::English => "Retrying soon",
             Locale::Chinese => "等待重试",
         }
     } else {
@@ -132,61 +197,64 @@ fn file_view(file: &TransferFile, locale: Locale) -> Element<'_, Message> {
     };
     let amount = if file.size == 0 {
         match locale {
-            Locale::English => {
-                format!("{} uploaded, total size unknown", format_bytes(file.bytes))
-            }
-            Locale::Chinese => format!("已上传 {}，总大小未知", format_bytes(file.bytes)),
+            Locale::English => format!("{} uploaded", format_bytes(file.bytes)),
+            Locale::Chinese => format!("已写回 {}", format_bytes(file.bytes)),
         }
     } else {
-        match locale {
-            Locale::English => format!(
-                "{} of {}",
-                format_bytes(file.bytes),
-                format_bytes(file.size)
-            ),
-            Locale::Chinese => {
-                format!("{} / {}", format_bytes(file.bytes), format_bytes(file.size))
-            }
-        }
+        format!("{} / {}", format_bytes(file.bytes), format_bytes(file.size))
     };
     let activity = if file.uploading {
         let eta = file
             .eta
             .map(|eta| format_eta(locale, eta))
             .unwrap_or_else(|| format_eta(locale, f64::NAN));
-        format!("{}/s - {eta}", format_bytes(file.speed.max(0.0) as u64))
+        format!("{}/s · {eta}", format_bytes(file.speed.max(0.0) as u64))
     } else {
         match locale {
-            Locale::English => "Queued locally; waiting for write-back delay or upload slot".into(),
-            Locale::Chinese => "已在本地排队，等待写回延迟或上传槽位".into(),
+            Locale::English => "Waiting for upload slot…".into(),
+            Locale::Chinese => "等待上传槽位…".into(),
         }
     };
     let retries = if file.tries > 0 {
         match locale {
-            Locale::English => format!(" - {} attempt(s)", file.tries),
-            Locale::Chinese => format!(" - 已尝试 {} 次", file.tries),
+            Locale::English => format!(" · retry {}", file.tries),
+            Locale::Chinese => format!(" · 已重试 {} 次", file.tries),
         }
     } else {
         String::new()
     };
     let mut details = column![
         row![
-            text(&file.name).size(14).width(Fill),
-            text(format!("{state}{retries}")).size(12),
+            icon(Icon::Document, 14.0, IconTone::Muted),
+            text(&file.name)
+                .size(13)
+                .font(theme::font_medium())
+                .width(Fill),
+            text(format!("{state}{retries}"))
+                .size(12)
+                .style(if file.tries > 0 {
+                    theme::text_warning
+                } else {
+                    theme::text_secondary
+                }),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(Center),
     ]
     .spacing(5);
     if file.size > 0 {
-        details = details.push(progress_bar(0.0..=100.0, file.percentage as f32));
+        details = details.push(
+            progress_bar(0.0..=100.0, file.percentage as f32)
+                .girth(Length::Fixed(3.0))
+                .style(|t| theme::progress_thin(t, ProgressTone::Normal)),
+        );
     }
     details = details.push(row![
-        text(amount).size(12),
+        text(amount).size(12).style(theme::text_secondary),
         Space::new().width(Fill),
-        text(activity).size(12)
+        text(activity).size(12).style(theme::text_secondary),
     ]);
-    container(details).padding([8, 0]).into()
+    container(details).padding([6, 0]).into()
 }
 
 fn format_eta(locale: Locale, seconds: f64) -> String {

@@ -9,6 +9,20 @@ pub struct FeedbackRequest {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WritebackState<'a> {
+    /// Persistent transfer status read failure (`failures >= 3`).
+    Unavailable(&'a String),
+    /// Active uploads, queued files, transfer errors, or exhausted local cache.
+    Active(&'a TransferSnapshot),
+    /// Empty queue observed, but consecutive two-poll unmount safety is not confirmed yet.
+    AwaitingConfirmation,
+    /// Two consecutive idle polls confirmed; aligned with backend safe-unmount check.
+    ConfirmedSynced(&'a TransferSnapshot),
+    /// Initial check or transient read failure before confirmation is established.
+    Checking,
+}
+
 #[derive(Default)]
 pub struct MountFeedbacks {
     mounts: HashMap<String, MountFeedback>,
@@ -56,14 +70,35 @@ impl MountFeedbacks {
         self.mounts.get(id)?.transfers.current()
     }
 
-    pub fn transfer_error(&self, id: &str) -> Option<&String> {
-        self.mounts.get(id)?.transfers.visible_error()
+    pub fn has_transfer_error(&self, id: &str) -> bool {
+        self.mounts
+            .get(id)
+            .is_some_and(|state| state.transfers.has_error())
     }
 
     pub fn synced(&self, id: &str) -> bool {
         self.mounts
             .get(id)
             .is_some_and(|state| state.transfers.synced())
+    }
+
+    pub fn writeback_state(&self, id: &str) -> WritebackState<'_> {
+        let Some(transfers) = self.mounts.get(id).map(|state| &state.transfers) else {
+            return WritebackState::Checking;
+        };
+        if let Some(error) = transfers.visible_error() {
+            return WritebackState::Unavailable(error);
+        }
+        let Some(snapshot) = transfers.current() else {
+            return WritebackState::Checking;
+        };
+        if transfer_is_active(snapshot) {
+            WritebackState::Active(snapshot)
+        } else if transfers.synced() {
+            WritebackState::ConfirmedSynced(snapshot)
+        } else {
+            WritebackState::AwaitingConfirmation
+        }
     }
 
     pub fn capacity(&self, id: &str) -> Option<&CapacityInfo> {
@@ -117,6 +152,10 @@ impl TransferState {
 
     pub fn visible_error(&self) -> Option<&String> {
         self.error.as_ref().filter(|_| self.failures >= 3)
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.error.is_some()
     }
 
     pub fn synced(&self) -> bool {

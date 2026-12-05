@@ -8,6 +8,9 @@ use iced::widget::{
 use iced::{Center, Element, Fill, Task, Theme, clipboard};
 
 use crate::i18n::Locale;
+use crate::ui::components::hairline;
+use crate::ui::svg_icons::{Icon, IconTone, icon};
+use crate::ui::theme;
 
 const MAX_ENTRIES: usize = 500;
 const MAX_MESSAGE_CHARS: usize = 4096;
@@ -62,6 +65,13 @@ pub enum Message {
     Action(text_editor::Action),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publication {
+    pub id: u64,
+    pub level: Level,
+    pub message: String,
+}
+
 pub struct ProgramLog {
     /// false = application screen; true = program log.
     pub panes: pane_grid::State<bool>,
@@ -72,6 +82,8 @@ pub struct ProgramLog {
     follow: bool,
     pending: usize,
     locale: Locale,
+    next_publication_id: u64,
+    latest_publication: Option<Publication>,
 }
 
 impl ProgramLog {
@@ -83,14 +95,20 @@ impl ProgramLog {
                 a: Box::new(pane_grid::Configuration::Pane(false)),
                 b: Box::new(pane_grid::Configuration::Pane(true)),
             }),
-            collapsed: false,
+            collapsed: true,
             entries: VecDeque::new(),
             content: text_editor::Content::new(),
             filter: String::new(),
             follow: true,
             pending: 0,
             locale,
+            next_publication_id: 1,
+            latest_publication: None,
         }
+    }
+
+    pub fn latest_publication(&self) -> Option<&Publication> {
+        self.latest_publication.as_ref()
     }
 
     pub fn info(&mut self, message: String) -> String {
@@ -115,9 +133,16 @@ impl ProgramLog {
         if bounded.len() < message.len() {
             bounded.push('…');
         }
-        if level != Level::Info {
+        if level == Level::Error {
             self.collapsed = false;
         }
+        let id = self.next_publication_id;
+        self.next_publication_id = self.next_publication_id.saturating_add(1);
+        self.latest_publication = Some(Publication {
+            id,
+            level,
+            message: bounded.clone(),
+        });
         if self
             .entries
             .back()
@@ -225,16 +250,29 @@ impl ProgramLog {
 
     pub fn view(&self, locale: Locale) -> Element<'_, Message> {
         let tr = |en, zh| if locale == Locale::English { en } else { zh };
-        let title = text(format!(
-            "{} ({}/{MAX_ENTRIES})",
-            tr("Program log", "程序日志"),
-            self.entries.len()
+        let title = row![
+            icon(Icon::Document, 14.0, IconTone::Secondary),
+            text(format!(
+                "{} ({}/{MAX_ENTRIES})",
+                tr("Diagnostic log", "诊断日志"),
+                self.entries.len()
+            ))
+            .size(13)
+            .font(theme::font_semibold()),
+        ]
+        .spacing(6)
+        .align_y(Center);
+        let toggle = button(icon(
+            if self.collapsed {
+                Icon::ChevronUp
+            } else {
+                Icon::Close
+            },
+            14.0,
+            IconTone::Secondary,
         ))
-        .size(16);
-        let toggle = button(tr(
-            if self.collapsed { "Expand" } else { "Collapse" },
-            if self.collapsed { "展开" } else { "收起" },
-        ))
+        .padding([5, 6])
+        .style(theme::button_ghost)
         .on_press(Message::Toggle);
         let mut header = row![title].spacing(10).align_y(Center);
         if !self.collapsed {
@@ -242,24 +280,40 @@ impl ProgramLog {
                 .push(
                     text_input(tr("Filter messages", "筛选日志"), &self.filter)
                         .on_input(Message::Filter)
+                        .style(theme::search_input)
                         .width(180)
-                        .size(14),
+                        .size(13),
                 )
                 .push(
                     checkbox(self.follow)
                         .label(tr("Follow", "实时滚动"))
                         .on_toggle(Message::Follow)
-                        .size(16)
-                        .text_size(14),
+                        .style(theme::checkbox_style)
+                        .size(15)
+                        .text_size(13),
                 )
-                .push(button(tr("Copy", "复制")).on_press(Message::Copy))
-                .push(button(tr("Clear", "清空")).on_press(Message::Clear));
+                .push(
+                    button(text(tr("Copy", "复制")).size(12))
+                        .padding([5, 10])
+                        .style(theme::button_secondary)
+                        .on_press(Message::Copy),
+                )
+                .push(
+                    button(text(tr("Clear", "清空")).size(12))
+                        .padding([5, 10])
+                        .style(theme::button_ghost)
+                        .on_press(Message::Clear),
+                );
             if self.pending > 0 {
-                header = header.push(text(format!("+{}", self.pending)).size(14));
+                header = header.push(
+                    text(format!("+{}", self.pending))
+                        .size(12)
+                        .style(theme::text_accent),
+                );
             }
         }
         header = header.push(Space::new().width(Fill)).push(toggle);
-        let mut body = column![header].spacing(8);
+        let mut body = column![hairline(), container(header).padding([8, 16])].spacing(0);
         if let Some(entry) = self.entries.back() {
             // The latest feedback stays visible even when history is filtered,
             // paused, or collapsed. Full text remains copyable in the log.
@@ -273,38 +327,60 @@ impl ProgramLog {
                 .collect();
             body = body.push(
                 container(
-                    text(format!(
-                        "[{}] [{}] {}",
-                        entry.time,
-                        entry.level.label(locale),
-                        summary
-                    ))
-                    .size(15),
+                    container(
+                        text(format!(
+                            "[{}] [{}] {}",
+                            entry.time,
+                            entry.level.label(locale),
+                            summary
+                        ))
+                        .size(13),
+                    )
+                    .padding([6, 10])
+                    .width(Fill)
+                    .style(move |theme| entry.level.style(theme)),
                 )
-                .padding([7, 10])
-                .width(Fill)
-                .style(move |theme| entry.level.style(theme)),
+                .padding([0, 16]),
             );
         }
         if !self.collapsed {
             body = body.push(
-                text_editor(&self.content)
-                    .placeholder(tr(
-                        "Application messages appear here",
-                        "程序运行消息会显示在这里",
-                    ))
-                    .on_action(Message::Action)
-                    .size(14)
-                    .height(Fill),
+                container(
+                    text_editor(&self.content)
+                        .placeholder(tr(
+                            "Application messages appear here",
+                            "程序运行消息会显示在这里",
+                        ))
+                        .on_action(Message::Action)
+                        .size(13)
+                        .height(Fill),
+                )
+                .padding([8, 16])
+                .width(Fill)
+                .height(Fill),
             );
         }
-        container(body).padding([10, 18]).width(Fill).into()
+        container(body)
+            .width(Fill)
+            .height(Fill)
+            .style(theme::canvas)
+            .into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starts_collapsed_and_warnings_keep_drawer_closed() {
+        let mut log = ProgramLog::new(Locale::Chinese);
+        assert!(log.collapsed);
+        log.info("Ready".into());
+        assert!(log.collapsed);
+        log.warning("Recovered settings".into());
+        assert!(log.collapsed);
+    }
 
     #[test]
     fn paused_history_retains_new_errors_without_losing_selection() {
@@ -372,5 +448,16 @@ mod tests {
             text_editor::Edit::Insert('X'),
         )));
         assert_eq!(log.content.text(), original);
+    }
+
+    #[test]
+    fn duplicate_publications_still_advance_feedback_id() {
+        let mut log = ProgramLog::new(Locale::Chinese);
+        log.info("文件管理器命令已注册".into());
+        let first = log.latest_publication().expect("first publication").id;
+        log.info("文件管理器命令已注册".into());
+        let second = log.latest_publication().expect("second publication").id;
+        assert!(second > first);
+        assert_eq!(log.entries.len(), 1);
     }
 }
