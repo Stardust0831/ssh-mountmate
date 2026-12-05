@@ -19,6 +19,7 @@ pub(super) enum Message {
 }
 
 enum Phase {
+    EditorLogin(u64),
     Starting,
     Authorizing(Box<Login>),
     Opening,
@@ -44,7 +45,12 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn begin(&mut self, directory: SaiDirectory, paths: &AppPaths) -> Task<Message> {
+    pub(super) fn begin(
+        &mut self,
+        directory: SaiDirectory,
+        paths: &AppPaths,
+        editor_login: Option<u64>,
+    ) -> Task<Message> {
         if self.exiting
             || self
                 .request
@@ -57,10 +63,12 @@ impl State {
         self.request = Some(Request {
             directory,
             active: Arc::new(AtomicBool::new(true)),
-            phase: Phase::Starting,
-            signed_in: false,
+            phase: editor_login.map_or(Phase::Starting, Phase::EditorLogin),
+            signed_in: editor_login.is_some(),
         });
-        if self.session.is_some() {
+        if editor_login.is_some() {
+            Task::none()
+        } else if self.session.is_some() {
             self.open(paths)
         } else {
             self.sign_in()
@@ -69,6 +77,31 @@ impl State {
 
     pub(super) fn remember(&mut self, session: Arc<Session>) {
         self.session = Some(session);
+    }
+
+    pub(super) fn editor_login(&self) -> Option<u64> {
+        match self.request.as_ref().map(|request| &request.phase) {
+            Some(Phase::EditorLogin(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn follow_editor(
+        &mut self,
+        editor: &sai_setup::State,
+        paths: &AppPaths,
+    ) -> Task<Message> {
+        if let Some(id) = self.editor_login()
+            && editor.pending_login() != Some(id)
+        {
+            if let Some(session) = editor.authorized_session(id) {
+                self.remember(session);
+                return self.open(paths);
+            }
+            // The original sign-in ended or was replaced; leave its feedback visible.
+            self.clear_request();
+        }
+        Task::none()
     }
 
     pub(super) fn signing_out(&self, message: &Message) -> bool {
@@ -254,6 +287,22 @@ impl State {
             content = content.push(text(detail)).push(actions);
         } else {
             match &self.request.as_ref()?.phase {
+                Phase::EditorLogin(_) => {
+                    return Some(
+                        row![
+                            text(tr(
+                                "Directory will open after sign-in.",
+                                "登录后将打开目录。"
+                            )),
+                            button(tr("Cancel directory open", "取消打开"))
+                                .on_press(Message::Cancel(id)),
+                        ]
+                        .spacing(12)
+                        .padding(10)
+                        .align_y(iced::Center)
+                        .into(),
+                    );
+                }
                 Phase::Starting => {
                     content = content.push(text(tr("Starting sign-in…", "正在发起登录…")))
                 }
@@ -305,12 +354,12 @@ mod tests {
         let paths = AppPaths::discover();
         let mut flow = State::default();
         let first = directory("first");
-        let _ = flow.begin(first.clone(), &paths);
+        let _ = flow.begin(first.clone(), &paths, None);
         let old = flow.generation;
         let fence = flow.request.as_ref().unwrap().active.clone();
-        let _ = flow.begin(first, &paths);
+        let _ = flow.begin(first, &paths, None);
         assert_eq!(flow.generation, old);
-        let _ = flow.begin(directory("second"), &paths);
+        let _ = flow.begin(directory("second"), &paths, None);
         assert!(!fence.load(Ordering::SeqCst));
         let _ = flow.update(Message::Cancel(old), &paths, Locale::English);
         let _ = flow.update(
@@ -325,6 +374,42 @@ mod tests {
         assert!(flow.authorization.is_some());
         let _ = flow.update(Message::Cancel(flow.generation), &paths, Locale::English);
         assert!(flow.request.is_none() && flow.authorization.is_none() && flow.session.is_none());
+    }
+
+    #[test]
+    fn directory_waits_for_the_original_editor_sign_in() {
+        let paths = AppPaths::discover();
+        let draft = mountmate_core::connection::ConnectionDraft::default();
+        let mut editor = sai_setup::State::default();
+        let _ = editor.update(
+            sai_setup::Message::Start,
+            &paths.data_dir,
+            Locale::English,
+            &draft,
+        );
+        let attempt = editor.pending_login().unwrap();
+        let mut flow = State::default();
+        let _ = flow.begin(directory("one"), &paths, Some(attempt));
+        let _ = flow.begin(directory("two"), &paths, Some(attempt));
+        let _ = flow.follow_editor(&editor, &paths);
+        assert_eq!(flow.editor_login(), Some(attempt));
+        assert_eq!(flow.request.as_ref().unwrap().directory, directory("two"));
+        assert!(flow.authorization.is_none());
+        let _ = flow.update(Message::Cancel(flow.generation), &paths, Locale::English);
+        assert!(flow.request.is_none());
+        assert_eq!(editor.pending_login(), Some(attempt));
+
+        let _ = flow.begin(directory("three"), &paths, editor.pending_login());
+        editor.reset();
+        let _ = editor.update(
+            sai_setup::Message::Start,
+            &paths.data_dir,
+            Locale::English,
+            &draft,
+        );
+        let _ = flow.follow_editor(&editor, &paths);
+        assert!(editor.pending_login().is_some_and(|id| id != attempt));
+        assert!(flow.request.is_none());
     }
 
     #[test]
@@ -361,13 +446,13 @@ mod tests {
     fn exit_waits_for_started_directory_work_to_return() {
         let paths = AppPaths::discover();
         let mut flow = State::default();
-        let _ = flow.begin(directory("one"), &paths);
+        let _ = flow.begin(directory("one"), &paths, None);
         let id = flow.generation;
         let active = flow.request.as_ref().unwrap().active.clone();
         flow.workers = 1;
         assert!(!flow.request_exit());
         assert!(!active.load(Ordering::SeqCst));
-        let _ = flow.begin(directory("two"), &paths);
+        let _ = flow.begin(directory("two"), &paths, None);
         assert!(flow.request.is_none());
         let _ = flow.update(
             Message::Opened(id, Err(sai_directory_open::OpenError::Cancelled)),

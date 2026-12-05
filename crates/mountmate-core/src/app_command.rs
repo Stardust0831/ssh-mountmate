@@ -86,7 +86,7 @@ pub enum AppCommandError {
 
 pub struct InstanceLock {
     #[cfg(not(windows))]
-    _file: File,
+    file: File,
     #[cfg(windows)]
     mutex: HANDLE,
 }
@@ -126,13 +126,21 @@ impl InstanceLock {
                 .write(true)
                 .open(path)?;
             match file.try_lock_exclusive() {
-                Ok(()) => Ok(Self { _file: file }),
+                Ok(()) => Ok(Self { file }),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     Err(AppCommandError::AlreadyRunning)
                 }
                 Err(error) => Err(error.into()),
             }
         }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the open file description.
+        let _ = FileExt::unlock(&self.file);
     }
 }
 

@@ -1,59 +1,65 @@
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use mountmate_core::mounted_directory::{MountedDirectory, resolve_mounted_directory};
+#[cfg(not(target_os = "linux"))]
+use mountmate_core::mounted_directory::MountedDirectory;
+use mountmate_core::mounted_directory::resolve_mounted_directory;
 use mountmate_core::sai_directory::SaiDirectory;
 
 /// Called after checking the current grant and observing the exact mount.
-pub fn open_mounted_directory(mountpoint: &Path, directory: &SaiDirectory) -> io::Result<()> {
-    open_folder(&resolve_mounted_directory(mountpoint, directory)?)
+pub fn open_mounted_directory(
+    mountpoint: &Path,
+    directory: &SaiDirectory,
+    active: &AtomicBool,
+) -> io::Result<()> {
+    let folder = resolve_mounted_directory(mountpoint, directory)?;
+    if !active.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_folder(&folder, active)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        open_folder(&folder)
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn open_folder(directory: &MountedDirectory) -> io::Result<()> {
-    use std::collections::HashMap;
-    use std::os::fd::AsFd;
-    use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::{Fd, OwnedObjectPath, Value};
-
-    // The portal receives the directory descriptor opened beneath the mount;
-    // it does not re-interpret a filename from the link as an executable.
-    let bus = Connection::session().map_err(io::Error::other)?;
-    let portal = Proxy::new(
-        &bus,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.OpenURI",
-    )
-    .map_err(io::Error::other)?;
-    let options: HashMap<&str, Value<'_>> = HashMap::new();
-    let _: OwnedObjectPath = portal
-        .call(
-            "OpenFile",
-            &("", Fd::from(directory.file().as_fd()), options),
-        )
-        .map_err(io::Error::other)?;
-    Ok(())
-}
+#[path = "mounted_directory_linux.rs"]
+mod linux;
 
 #[cfg(target_os = "macos")]
 fn open_folder(directory: &MountedDirectory) -> io::Result<()> {
     use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSString, NSURL};
     use std::os::unix::fs::MetadataExt;
 
     let opened = directory.file().metadata()?;
-    let current = std::fs::metadata(directory.path())?;
-    if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+    // Finder's folder-only API takes a path. Darwin's /.vol namespace names
+    // the object by volume/device and inode, even when its original name moves.
+    let object_path = format!("/.vol/{}/{}", opened.dev(), opened.ino());
+    let object = std::fs::metadata(&object_path)?;
+    if !object.is_dir() || (opened.dev(), opened.ino()) != (object.dev(), object.ino()) {
         return Err(io::Error::other("directory changed before opening"));
     }
-    let path = directory
+    let reference = |path: &NSString| {
+        NSURL::fileURLWithPath_isDirectory(path, true)
+            .fileReferenceURL()
+            .filter(|url| url.isFileReferenceURL())
+            .ok_or_else(|| io::Error::other("volume does not provide stable directory references"))
+    };
+    let original_path = directory
         .path()
         .to_str()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    if NSWorkspace::sharedWorkspace()
-        .selectFile_inFileViewerRootedAtPath(None, &NSString::from_str(path))
-    {
+    let object_path = NSString::from_str(&object_path);
+    if reference(&NSString::from_str(original_path))? != reference(&object_path)? {
+        return Err(io::Error::other("directory changed before opening"));
+    }
+    if NSWorkspace::sharedWorkspace().selectFile_inFileViewerRootedAtPath(None, &object_path) {
         Ok(())
     } else {
         Err(io::Error::other("file viewer could not open the directory"))

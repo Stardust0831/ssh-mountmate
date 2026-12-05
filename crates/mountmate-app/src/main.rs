@@ -1974,7 +1974,10 @@ impl App {
         }
         self.sync_tray();
         self.program_log.set_locale(self.locale());
-        task
+        let resumed = self
+            .directory_link
+            .follow_editor(&self.editor.sai, &self.paths);
+        Task::batch([task, resumed.map(Message::DirectoryLink)])
     }
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
@@ -3328,7 +3331,10 @@ impl App {
                     ) {
                         self.directory_link.forget();
                     }
-                    let authenticated = matches!(&message, sai_setup::Message::Authorized(..));
+                    let authorized = match &message {
+                        sai_setup::Message::Authorized(id, Ok(_)) => Some(*id),
+                        _ => None,
+                    };
                     let previous = self.editor.sai.feedback(locale);
                     let cancelled = matches!(message, sai_setup::Message::Cancel);
                     let directory_only = self.editor.sai.directory_only();
@@ -3336,7 +3342,9 @@ impl App {
                         self.editor
                             .sai
                             .update(message, &self.paths.data_dir, locale, draft);
-                    if authenticated && let Some(session) = self.editor.sai.session() {
+                    if let Some(session) =
+                        authorized.and_then(|id| self.editor.sai.authorized_session(id))
+                    {
                         self.directory_link.remember(session);
                     }
                     match configured {
@@ -4921,10 +4929,9 @@ impl App {
     }
 
     fn open_sai_directory(&mut self, directory: SaiDirectory) -> Task<Message> {
-        if self.editor.sai.signing_in() {
-            self.editor.sai.reset();
-        }
-        let open = self.directory_link.begin(directory, &self.paths);
+        let open =
+            self.directory_link
+                .begin(directory, &self.paths, self.editor.sai.pending_login());
         Task::batch([self.show_main_window(), open.map(Message::DirectoryLink)])
     }
 
@@ -6768,8 +6775,15 @@ impl App {
 
     fn screen_view(&self) -> Element<'_, Message> {
         if let Some(view) = self.directory_link.view(self.locale()) {
+            if self.directory_link.editor_login().is_some() {
+                return column![view.map(Message::DirectoryLink), self.navigation_view()].into();
+            }
             return view.map(Message::DirectoryLink);
         }
+        self.navigation_view()
+    }
+
+    fn navigation_view(&self) -> Element<'_, Message> {
         match self.navigation.current() {
             Screen::Connections => self.main_view(),
             Screen::TransferCenter => self.transfer_center_view(),

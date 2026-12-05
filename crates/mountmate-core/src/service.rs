@@ -166,6 +166,11 @@ impl MountService {
         let external_ssh = self.interactive_ssh_arguments(server)?;
         let rclone = resolve_rclone(&self.paths, &self.app_root, None)?
             .ok_or(ServiceError::RcloneMissing)?;
+        let mut cache_dir = if settings.cache_root.as_os_str().is_empty() {
+            self.paths.mount_cache_dir(server.remote_name())
+        } else {
+            expand_home_path(&settings.cache_root).join(server.remote_name())
+        };
         let (prepared_server, effective_server, trusted_hosts, binding) =
             if let Some(read_only) = read_only {
                 // This entry uses the existing enrolled identity and trust record;
@@ -175,7 +180,11 @@ impl MountService {
             } else {
                 let prepared = self.prepare_server_credentials(server)?;
                 let (effective, trust) = self.ensure_remote(&prepared, external_ssh.as_deref())?;
-                let binding = if is_native_directory_profile(&effective, &self.paths) {
+                // An explicit reconnect lets rclone resume its own interrupted writes.
+                // Links always start from the authorized cache in the branch above.
+                let binding = if is_native_directory_profile(&effective, &self.paths)
+                    && !legacy_cache_needs_recovery(&cache_dir).unwrap_or(true)
+                {
                     Some(DirectoryMountConfig::new(
                         &effective,
                         trust
@@ -197,11 +206,6 @@ impl MountService {
         self.reserve_recorded_mountpoints(&mut allocator, &server.id);
         let retry_automatic = matches!(server.mountpoint.trim(), "" | HOME_MOUNTPOINT_VALUE)
             || server.mountpoint.eq_ignore_ascii_case("auto");
-        let mut cache_dir = if settings.cache_root.as_os_str().is_empty() {
-            self.paths.mount_cache_dir(server.remote_name())
-        } else {
-            expand_home_path(&settings.cache_root).join(server.remote_name())
-        };
         if let Some(binding) = &binding {
             cache_dir.push(&binding.cache_key);
         }
@@ -689,6 +693,41 @@ fn is_native_directory_profile(server: &ServerConfig, paths: &AppPaths) -> bool 
         && server.remote_path.starts_with('/')
 }
 
+/// rclone persists its in-memory upload queue in the Dirty flag of vfsMeta items.
+/// Leave unknown metadata to the same normal rclone reconnect that owned it.
+fn legacy_cache_needs_recovery(cache_dir: &Path) -> std::io::Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct CachedFile {
+        #[serde(rename = "Dirty")]
+        dirty: bool,
+    }
+    let root = cache_dir.join("vfsMeta");
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Ok(true),
+    }
+    let mut directories = vec![root];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if kind.is_file() {
+                let reader = std::io::BufReader::new(fs::File::open(entry.path())?);
+                if serde_json::from_reader::<_, CachedFile>(reader).map_or(true, |item| item.dirty)
+                {
+                    return Ok(true);
+                }
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn relative_refresh_dir(requested: &str, mountpoint: &str, windows: bool) -> Option<String> {
     let normalize = |value: &str| {
         normalize_explorer_refresh_path(value, windows)
@@ -864,19 +903,31 @@ mod tests {
         };
         let service = MountService::new(paths.clone(), app);
         let link = service.directory_config(&server, false).unwrap();
-        assert!(matches!(
-            service.mount(&server, &Settings::default()),
-            Err(ServiceError::Runtime(RuntimeError::NotReady { .. }))
-        ));
-        let argv_and_config = fs::read_to_string(paths.mount_log(server.remote_name())).unwrap();
-        let cache_dir = paths
-            .mount_cache_dir(server.remote_name())
-            .join(&link.cache_key);
-        assert!(
-            argv_and_config
-                .lines()
-                .any(|arg| Path::new(arg) == cache_dir)
-        );
+        let legacy = paths.mount_cache_dir(server.remote_name());
+        let metadata = legacy.join("vfsMeta/project/project/results");
+        crate::storage::atomic_write(&metadata, br#"{"Dirty":true}"#).unwrap();
+        let log = paths.mount_log(server.remote_name());
+        let capture = |directory_link| {
+            let result = if directory_link {
+                service.mount_directory(&server, &Settings::default(), false)
+            } else {
+                service.mount(&server, &Settings::default())
+            };
+            assert!(matches!(
+                result,
+                Err(ServiceError::Runtime(RuntimeError::NotReady { .. }))
+            ));
+            let invocation = fs::read_to_string(&log).unwrap();
+            fs::remove_file(&log).unwrap();
+            invocation
+        };
+        assert!(capture(false).lines().any(|arg| Path::new(arg) == legacy));
+        let scoped = legacy.join(&link.cache_key);
+        assert!(capture(true).lines().any(|arg| Path::new(arg) == scoped));
+        assert_eq!(fs::read(&metadata).unwrap(), br#"{"Dirty":true}"#);
+        fs::write(metadata, br#"{"Dirty":false}"#).unwrap();
+        let argv_and_config = capture(false);
+        assert!(argv_and_config.lines().any(|arg| Path::new(arg) == scoped));
         assert!(argv_and_config.contains(&link.content));
         assert!(!argv_and_config.lines().any(|arg| arg == "--read-only"));
     }

@@ -180,8 +180,12 @@ pub(crate) async fn open(
         tokio::task::spawn_blocking(move || {
             service.with_directory_mount(&target, read_only, &expected, |mountpoint| {
                 check_active(&active)?;
-                mountmate_platform::open_mounted_directory(mountpoint, &request)
-                    .map_err(|_| OpenError::NotDirectory)
+                mountmate_platform::open_mounted_directory(mountpoint, &request, &active).map_err(
+                    |error| match error.kind() {
+                        std::io::ErrorKind::Interrupted => OpenError::Cancelled,
+                        _ => OpenError::NotDirectory,
+                    },
+                )
             })?
         })
         .await

@@ -12,7 +12,10 @@ notify-rust.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-lite = "2"
 gio = "0.18"
+tokio = { workspace = true, features = ["time", "macros"] }
+uuid.workspace = true
 zbus.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

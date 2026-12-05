@@ -147,12 +147,14 @@ pub struct State {
     directory_target: Option<ConnectionTarget>,
 }
 impl State {
-    pub(crate) fn signing_in(&self) -> bool {
-        self.pending && self.session.is_none()
+    pub(crate) fn pending_login(&self) -> Option<u64> {
+        (self.pending && self.session.is_none()).then_some(self.generation)
     }
 
-    pub(crate) fn session(&self) -> Option<Arc<Session>> {
-        self.session.clone()
+    pub(crate) fn authorized_session(&self, generation: u64) -> Option<Arc<Session>> {
+        self.session
+            .clone()
+            .filter(|_| self.generation == generation)
     }
     pub fn reset(&mut self) {
         if let Some(task) = self.task.take() {
