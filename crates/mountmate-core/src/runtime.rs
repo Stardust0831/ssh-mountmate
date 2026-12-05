@@ -1130,7 +1130,14 @@ mod tests {
             arguments: &[String],
             log: &Path,
         ) -> Result<u32, String> {
-            self.spawn(program, arguments, log)
+            let pid = self.spawn(program, arguments, log)?;
+            let mut argv = vec![program.display().to_string()];
+            argv.extend_from_slice(arguments);
+            *self.last.borrow_mut() = Some(ProcessSnapshot {
+                arguments: Some(argv),
+                started_at: 100,
+            });
+            Ok(pid)
         }
 
         fn snapshot(&self, _pid: u32) -> Option<ProcessSnapshot> {
@@ -1383,10 +1390,7 @@ mod tests {
         fs::write(&trust, "storage.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti\n").unwrap();
         let access = DirectoryMountConfig::new(&server, &trust, true).unwrap();
         let mnt = temp.path().join("mnt");
-        let mut args = matching_arguments(temp.path());
-        args[3] = server.remote_spec();
-        let (_, snapshot) = state(temp.path(), Some(args));
-        let processes = FakeProcesses::new([Some(snapshot)]);
+        let processes = FakeProcesses::new([]);
         let rc = FakeRc {
             pid: Ok(42),
             quit_calls: RefCell::new(0),
@@ -1394,7 +1398,7 @@ mod tests {
         let mountpoint = DirectoryMountpoint::default();
         let runtime =
             MountRuntime::new(&paths, &processes, &rc, &mountpoint).with_options(options());
-        let mount = |path: &Path| {
+        let mount = |runtime: &MountRuntime<'_>, path: &Path| {
             runtime.mount_with_binding(
                 MountRequest {
                     server: &server,
@@ -1409,11 +1413,40 @@ mod tests {
         let other_volume = temp.path().join("another-volume");
         fs::create_dir(&other_volume).unwrap();
         assert!(matches!(
-            mount(&other_volume),
+            mount(&runtime, &other_volume),
             Err(RuntimeError::MountpointReserved(_))
         ));
         assert_eq!(*processes.spawn_calls.borrow(), 0);
-        let current = mount(&mnt).unwrap();
+        let timeout_paths = AppPaths {
+            state_dir: temp.path().join("timeout-state"),
+            ..paths.clone()
+        };
+        let timed = MountRuntime::new(&timeout_paths, &processes, &rc, &mountpoint).with_options(
+            RuntimeOptions {
+                ready_timeout: Duration::ZERO,
+                ready_stable_for: Duration::from_secs(1),
+                ..options()
+            },
+        );
+        let starting = temp.path().join("starting-mount");
+        // The initial root opens, then the kernel can no longer verify our source at this mountpoint.
+        mountpoint
+            .observations
+            .borrow_mut()
+            .extend([starting.clone(), temp.path().join("unverifiable-source")]);
+        assert!(
+            matches!(mount(&timed, &starting), Err(RuntimeError::DirectoryStartupCleanup { startup, cleanup, .. })
+            if matches!(*startup, RuntimeError::NotReady { .. }) && matches!(*cleanup, RuntimeError::DirectoryRootUnverified))
+        );
+        assert_eq!(
+            timed.load_state(&server.id).unwrap().unwrap().phase,
+            MountPhase::Starting
+        );
+        assert!(timed.directory_config_path(&server.id).exists());
+        assert!(timeout_paths.rc_htpasswd_file(&server.id).exists());
+        assert_eq!(*rc.quit_calls.borrow(), 0);
+        assert!(processes.signals.borrow().is_empty());
+        let current = mount(&runtime, &mnt).unwrap();
         let mut argv = vec!["rclone".to_owned()];
         argv.extend(processes.spawned_arguments.borrow().iter().cloned());
         assert_eq!(argv.last().unwrap(), "--read-only");
@@ -1437,7 +1470,6 @@ mod tests {
             snapshot.get(server.remote_name(), "skip_links").as_deref(),
             Some("true")
         );
-        processes.last.borrow_mut().as_mut().unwrap().arguments = Some(argv);
         let root_id = runtime
             .with_directory_mount(&server, &access, &current, |root| {
                 assert!(matches!(
@@ -1448,30 +1480,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(Some(root_id), current.mount_identity);
-        mountpoint
-            .observations
-            .borrow_mut()
-            .push_back(other_volume.clone());
-        let timeout = RuntimeError::NotReady {
-            log: current.log.clone(),
-            tail: String::new(),
-        };
-        let failed = runtime.failed_start(
-            &current,
-            timeout,
-            Some(&processes.spawned_arguments.borrow()),
-        );
-        assert!(matches!(
-            failed,
-            RuntimeError::DirectoryStartupCleanup { .. }
-        ));
-        assert_eq!(*rc.quit_calls.borrow(), 0);
-        assert!(processes.signals.borrow().is_empty());
-        assert_eq!(
-            runtime.load_state(&server.id).unwrap().as_ref(),
-            Some(&current)
-        );
-        assert!(runtime.directory_config_path(&server.id).exists());
         mountpoint
             .observations
             .borrow_mut()

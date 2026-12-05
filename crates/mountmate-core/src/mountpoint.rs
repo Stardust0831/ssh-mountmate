@@ -176,17 +176,15 @@ pub(crate) fn system_mountpoint_absent(path: &Path) -> bool {
         {
             use std::os::unix::ffi::OsStrExt;
             rustix::fs::statfs(&target).is_ok_and(|info| {
-                let name = info
-                    .f_mntonname
-                    .split(|&c| c == 0)
-                    .next()
-                    .unwrap_or_default();
-                !name.is_empty()
-                    && !name.iter().map(|&c| c as u8).eq(target
-                        .as_os_str()
-                        .as_bytes()
-                        .iter()
-                        .copied())
+                let Some(end) = info.f_mntonname.iter().position(|&c| c == 0) else {
+                    return false;
+                };
+                if end == 0 || end + 1 == info.f_mntonname.len() {
+                    return false;
+                }
+                let bytes: Vec<u8> = info.f_mntonname[..end].iter().map(|&c| c as u8).collect();
+                let mounted_at = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+                target != mounted_at && target.starts_with(mounted_at)
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
