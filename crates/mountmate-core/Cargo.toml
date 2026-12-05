@@ -19,6 +19,7 @@ directories.workspace = true
 ed25519-dalek.workspace = true
 fs2.workspace = true
 glob.workspace = true
+percent-encoding.workspace = true
 reqwest.workspace = true
 rand_core.workspace = true
 ring.workspace = true
@@ -27,7 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
 sha2.workspace = true
-ssh-key.workspace = true
+ssh-key = { workspace = true, features = ["ed25519"] }
 sysinfo.workspace = true
 thiserror.workspace = true
 url.workspace = true

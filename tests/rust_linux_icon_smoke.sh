@@ -59,6 +59,9 @@ assert wm_class.count(identity) == 2, wm_class
 launcher = Path(data_home) / "applications" / f"{identity}.desktop"
 content = launcher.read_text()
 assert f"Icon={identity}\n" in content and f"StartupWMClass={identity}\n" in content
+assert "MimeType=x-scheme-handler/ssh-mountmate;\n" in content
+handler = subprocess.check_output(["gio", "mime", "x-scheme-handler/ssh-mountmate"], text=True)
+assert f"{identity}.desktop" in handler, handler
 assert Path(executable).name in content
 icon = Path(data_home) / "icons/hicolor/256x256/apps" / f"{identity}.png"
 assert icon.read_bytes() == (Path(assets) / "ssh-mountmate-logo-256.png").read_bytes()

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use mountmate_core::app_command::AppCommand;
+use mountmate_core::sai_directory::SaiDirectory;
 use mountmate_core::update_helper::{UpdateHealthAuthorization, UpdateHelperAuthorization};
 use mountmate_core::{APP_NAME, VERSION};
 
@@ -35,6 +36,22 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Launc
     if arguments.is_empty() {
         return Ok(LaunchAction::Gui {
             command: AppCommand::ShowMain,
+            update_health: None,
+        });
+    }
+    // Protocol handlers pass the entire URL as one argument. Never combine a
+    // browser launch with any other command or internal update arguments.
+    if arguments.iter().any(|arg| {
+        arg.split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("ssh-mountmate"))
+    }) {
+        let [uri] = arguments.as_slice() else {
+            return Err("A directory link must be the only argument".into());
+        };
+        return Ok(LaunchAction::Gui {
+            command: AppCommand::OpenSaiDirectory(
+                SaiDirectory::from_uri(uri).map_err(|e| e.to_string())?,
+            ),
             update_health: None,
         });
     }
@@ -141,6 +158,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Launc
                 )?;
                 None
             }
+            _ if argument.contains("://") => return Err("Invalid SAI directory link".into()),
             _ => return Err(format!("unknown argument: {argument}")),
         };
         if let Some(candidate) = candidate {
@@ -221,6 +239,7 @@ pub(crate) fn help() -> String {
 
 Usage: SSHMountMate [COMMAND]
 
+  ssh-mountmate://open?...       Open an authorized SAI directory link
   --show-main                    Activate the main window
   --show-transfers               Open the transfer center
   --mount-id ID                  Mount one saved connection
@@ -292,6 +311,31 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).into()).collect()
+    }
+
+    #[test]
+    fn directory_links_use_the_gui_and_accept_no_other_arguments() {
+        let uri = concat!(
+            "ssh-mountmate://open?site=site-a&root=",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "&subpath=notes"
+        );
+        assert_eq!(
+            parse(args(&[uri])).unwrap(),
+            LaunchAction::Gui {
+                command: AppCommand::OpenSaiDirectory(SaiDirectory::from_uri(uri).unwrap()),
+                update_health: None,
+            }
+        );
+        for arguments in [args(&[uri, "--mount-all"]), args(&["--open-id", uri])] {
+            assert!(parse(arguments).is_err());
+        }
+        for uri in [
+            "ssh-mountmate://open?token=private-value",
+            "https://example.org/?token=private-value",
+        ] {
+            assert!(!parse(args(&[uri])).unwrap_err().contains("private-value"));
+        }
     }
 
     #[test]

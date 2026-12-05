@@ -16,7 +16,22 @@ pub(crate) struct LocalKey {
 }
 pub(crate) fn load_or_create(data_dir: &Path, context: &[u8]) -> Result<LocalKey, Error> {
     let (directory, _lock) = key_directory(data_dir, context)?;
-    load_current(&directory, context)
+    load_current(&directory, context, true)
+}
+
+pub(crate) fn existing(data_dir: &Path, context: &[u8]) -> Result<LocalKey, Error> {
+    let root = data_dir.join("sai-keys");
+    let directory = root.join(format!("{:x}", Sha256::digest(context)));
+    for path in [&root, &directory] {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::KeyNotConfigured);
+            }
+            _ => return Err(Error::KeyStorage),
+        }
+    }
+    load_current(&directory, context, false)
 }
 
 /// A human-requested replacement never overwrites a key used by a saved connection.
@@ -26,7 +41,7 @@ pub(crate) fn renew(
     retired_request_id: &str,
 ) -> Result<LocalKey, Error> {
     let (directory, _lock) = key_directory(data_dir, context)?;
-    let current = load_current(&directory, context)?;
+    let current = load_current(&directory, context, true)?;
     if current.request_id != retired_request_id {
         // Another setup attempt already replaced the retired intent. Resume it.
         return Ok(current);
@@ -59,7 +74,7 @@ fn key_directory(data_dir: &Path, context: &[u8]) -> Result<(PathBuf, FileLock),
     Ok((directory, lock))
 }
 
-fn load_current(directory: &Path, context: &[u8]) -> Result<LocalKey, Error> {
+fn load_current(directory: &Path, context: &[u8], allow_create: bool) -> Result<LocalKey, Error> {
     let current = current_key_id(directory)?;
     let path = directory.join(
         current
@@ -86,6 +101,9 @@ fn load_current(directory: &Path, context: &[u8]) -> Result<LocalKey, Error> {
             key
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && current.is_none() => {
+            if !allow_create {
+                return Err(Error::KeyNotConfigured);
+            }
             let key = PrivateKey::from(Ed25519Keypair::random(&mut rand_core::OsRng));
             write_key(&path, &key)?;
             key

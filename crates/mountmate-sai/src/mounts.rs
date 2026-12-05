@@ -1,12 +1,16 @@
 //! Read-only directory discovery. Native SFTP permissions remain authoritative.
-use crate::{Connection, Error, Session, display_value, transport};
+use crate::enrollment::Status;
+use crate::{Connection, Error, Session, display_value, key, transport};
 use mountmate_core::connection::ConnectionDraft;
 use mountmate_core::model::MountMapping;
+use mountmate_core::sai_directory::valid_root_id;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 pub(crate) const SCHEMA: &str = "ssh.mount-roots/v1";
 const PAGE_SIZE: usize = 20;
+const MAX_LOOKUP_PAGES: usize = 256;
 // Twenty maximum-length Unicode names and paths, including JSON surrogate escapes.
 const PAGE_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -35,6 +39,14 @@ pub struct MountRoot {
     pub role: MountRole,
 }
 
+/// The account, SSH endpoint and directory grant observed together for an open request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedDirectory {
+    pub account_id: String,
+    pub connection: Connection,
+    pub root: MountRoot,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MountRootPage {
     schema_version: String,
@@ -44,6 +56,79 @@ pub struct MountRootPage {
 }
 
 impl Session {
+    pub async fn authorize_directory(
+        &self,
+        site_id: &str,
+        root_id: &str,
+    ) -> Result<AuthorizedDirectory, Error> {
+        self.check_expiry()?;
+        if !valid_root_id(root_id) {
+            return Err(Error::Contract);
+        }
+        let fresh = self.client.connection_directory(&self.token).await?;
+        if fresh.account_id != self.directory.account_id {
+            return Err(Error::Forbidden);
+        }
+        let connection = fresh
+            .connections
+            .into_iter()
+            .find(|site| site.site_id == site_id)
+            .ok_or(Error::Forbidden)?;
+        let mut selected = None;
+        let mut cursor = None;
+        let mut cursors = HashSet::new();
+        for _ in 0..MAX_LOOKUP_PAGES {
+            let page = self.mount_roots(&connection, cursor.as_deref()).await?;
+            for item in page.items {
+                if item.id == root_id && selected.replace(item).is_some() {
+                    return Err(Error::Contract);
+                }
+            }
+            match page.next_cursor {
+                None => {
+                    return Ok(AuthorizedDirectory {
+                        account_id: fresh.account_id,
+                        connection,
+                        root: selected.ok_or(Error::Forbidden)?,
+                    });
+                }
+                Some(next) if cursors.insert(next.clone()) => cursor = Some(next),
+                Some(_) => return Err(Error::Contract),
+            }
+        }
+        Err(Error::Unavailable)
+    }
+
+    /// Verify the key already enrolled for this account and site without starting enrollment.
+    pub async fn directory_key(
+        &self,
+        directory: &AuthorizedDirectory,
+        data_dir: &Path,
+    ) -> Result<PathBuf, Error> {
+        self.check_expiry()?;
+        if directory.account_id != self.directory.account_id
+            || !self.connections().contains(&directory.connection)
+        {
+            return Err(Error::Forbidden);
+        }
+        let context = self.key_context(&directory.connection)?;
+        let data_dir = data_dir.to_owned();
+        let existing = tokio::task::spawn_blocking(move || key::existing(&data_dir, &context))
+            .await
+            .map_err(|_| Error::KeyStorage)??;
+        let receipt = self.registered_key(&existing.request_id).await?;
+        match receipt.validate(
+            &existing.request_id,
+            &directory.connection.site_id,
+            &existing.fingerprint,
+            &self.client.portal,
+            self.client.browser_verification,
+        )? {
+            Status::Applied => Ok(existing.path),
+            Status::Pending(_) => Err(Error::SyncPending),
+        }
+    }
+
     pub fn has_mount_directory_discovery(&self) -> bool {
         self.client.mount_roots
     }

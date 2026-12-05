@@ -8,7 +8,9 @@ mod transport;
 
 pub use enrollment::EnrollmentProgress;
 use enrollment::{Enrollment, Status as EnrollmentStatus};
-pub use mounts::{MountRole, MountRoot, MountRootKind, MountRootPage, apply_selected_roots};
+pub use mounts::{
+    AuthorizedDirectory, MountRole, MountRoot, MountRootKind, MountRootPage, apply_selected_roots,
+};
 
 use mountmate_core::connection::{ConnectionDraft, ConnectionSource};
 use mountmate_core::credential::CredentialKind;
@@ -55,6 +57,8 @@ pub enum Error {
     Forbidden,
     #[error("Could not securely create or read the local SSH key.")]
     KeyStorage,
+    #[error("Set up the SSH connection for this account and site first.")]
+    KeyNotConfigured,
     #[error("The public key is still being applied. Retry with the same local key.")]
     SyncPending,
     #[error("Browser confirmation is still required. Retry with the same local key.")]
@@ -352,6 +356,18 @@ impl Client {
                 .is_none_or(|scopes| scopes.iter().any(|s| s.as_str() == MOUNT_SCOPE));
         let token = Zeroizing::new(token.access_token().secret().clone());
         let expires_at = Instant::now() + lifetime.min(LOGIN_LIMIT);
+        let directory = self.connection_directory(&token).await?;
+        Ok(Session {
+            client: self.clone(),
+            token,
+            expires_at,
+            directory,
+            mount_roots_granted,
+            key_enrollment_allowed: login.required_scopes.contains(&"sai.ssh.keys.write"),
+        })
+    }
+
+    async fn connection_directory(&self, token: &str) -> Result<Directory, Error> {
         let directory: Directory = transport::json(
             self.http
                 .send(
@@ -362,19 +378,12 @@ impl Client {
                                 .join("/v1/account/ssh/connections")
                                 .map_err(|_| Error::Contract)?,
                         )
-                        .bearer_auth(token.as_str()),
+                        .bearer_auth(token),
                 )
                 .await?,
         )?;
         directory.validate()?;
-        Ok(Session {
-            client: self.clone(),
-            token,
-            expires_at,
-            directory,
-            mount_roots_granted,
-            key_enrollment_allowed: login.required_scopes.contains(&"sai.ssh.keys.write"),
-        })
+        Ok(directory)
     }
 }
 impl Directory {
@@ -444,13 +453,7 @@ impl Session {
         if !self.connections().contains(site) {
             return Err(Error::Contract);
         }
-        let context = serde_json::to_vec(&(
-            self.client.portal.as_str(),
-            self.client.issuer.as_str(),
-            &self.directory.account_id,
-            &site.site_id,
-        ))
-        .map_err(|_| Error::Contract)?;
+        let context = self.key_context(site)?;
         let load_dir = data_dir.to_owned();
         let load_context = context.clone();
         let mut key =
@@ -517,6 +520,39 @@ impl Session {
                 .await?,
         )
     }
+    fn key_context(&self, site: &Connection) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&(
+            self.client.portal.as_str(),
+            self.client.issuer.as_str(),
+            &self.directory.account_id,
+            &site.site_id,
+        ))
+        .map_err(|_| Error::Contract)
+    }
+
+    async fn registered_key(&self, request_id: &str) -> Result<Enrollment, Error> {
+        self.check_expiry()?;
+        let response = self
+            .client
+            .http
+            .send(
+                self.client
+                    .http
+                    .client
+                    .get(
+                        self.client
+                            .portal
+                            .join(&format!("/v1/account/ssh/keys/{request_id}"))
+                            .map_err(|_| Error::Contract)?,
+                    )
+                    .bearer_auth(self.token.as_str()),
+            )
+            .await?;
+        if response.status().as_u16() == 404 {
+            return Err(Error::KeyNotConfigured);
+        }
+        transport::json(response)
+    }
     async fn wait_for_key(
         &self,
         mut response: Enrollment,
@@ -553,24 +589,7 @@ impl Session {
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                self.check_expiry()?;
-                response = transport::json(
-                    self.client
-                        .http
-                        .send(
-                            self.client
-                                .http
-                                .client
-                                .get(
-                                    self.client
-                                        .portal
-                                        .join(&format!("/v1/account/ssh/keys/{}", key.request_id))
-                                        .map_err(|_| Error::Contract)?,
-                                )
-                                .bearer_auth(self.token.as_str()),
-                        )
-                        .await?,
-                )?;
+                response = self.registered_key(&key.request_id).await?;
             }
         };
         tokio::time::timeout(limit, wait).await.map_err(|_| {

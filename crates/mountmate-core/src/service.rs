@@ -10,7 +10,7 @@ use std::os::windows::process::CommandExt;
 use thiserror::Error;
 
 use crate::capacity::{CapacityError, CapacityInfo, mounted_capacity, session_capacity};
-use crate::connection::{SshImportPlan, plan_ssh_imports};
+use crate::connection::{ConnectionSource, SshImportPlan, plan_ssh_imports};
 use crate::credential::{CredentialError, SystemCredentialStore, hydrate_server_from_system};
 use crate::host_key::{HostKeyReview, discover_host_keys};
 use crate::interactive_ssh::{InteractiveSshError, InteractiveSshSession};
@@ -19,9 +19,9 @@ use crate::paths::AppPaths;
 use crate::process::MountStatus;
 use crate::rc::{HttpRcClient, RcError, RefreshResult};
 use crate::rclone::{
-    RcloneConfigError, RcloneRemote, clear_rclone_remote_secrets, native_server_needs_ssh_defaults,
-    native_server_with_defaults, normalize_explorer_refresh_path, normalize_refresh_relative_path,
-    write_rclone_remote,
+    DirectoryMountConfig, RcloneConfigError, RcloneRemote, clear_rclone_remote_secrets,
+    native_server_needs_ssh_defaults, native_server_with_defaults, normalize_explorer_refresh_path,
+    normalize_refresh_relative_path, write_rclone_remote,
 };
 use crate::rclone_binary::{RcloneBinaryError, resolve_rclone};
 use crate::runtime::{
@@ -34,7 +34,7 @@ use crate::ssh::{
 };
 use crate::storage::{StorageError, read_json};
 use crate::transfer::TransferSnapshot;
-use crate::{ConnectionMethod, MountState, ServerConfig, Settings};
+use crate::{AuthMethod, ConnectionMethod, MountState, ServerConfig, Settings};
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -96,12 +96,98 @@ impl MountService {
         server: &ServerConfig,
         settings: &Settings,
     ) -> Result<MountState, ServiceError> {
+        self.mount_with_access(server, settings, None)
+    }
+
+    /// Mount just the exact saved SAI mapping selected by the authorization client.
+    pub fn mount_directory(
+        &self,
+        server: &ServerConfig,
+        settings: &Settings,
+        read_only: bool,
+    ) -> Result<MountState, ServiceError> {
+        self.mount_with_access(server, settings, Some(read_only))
+    }
+
+    /// Return only a verified, ready incarnation with the original endpoint, key,
+    /// remote path and access mode. Never treat a mismatched active mount as free.
+    pub fn observed_directory(
+        &self,
+        server: &ServerConfig,
+        read_only: bool,
+    ) -> Result<Option<MountState>, ServiceError> {
+        let binding = self.directory_config(server, read_only)?;
+        self.with_runtime(|runtime| Ok(runtime.directory_mount(server, &binding)?))
+    }
+
+    /// Keep ordinary unmount/remount operations serialized with the final directory open.
+    pub fn with_directory_mount<T>(
+        &self,
+        server: &ServerConfig,
+        read_only: bool,
+        expected: &MountState,
+        action: impl FnOnce(&Path) -> T,
+    ) -> Result<T, ServiceError> {
+        let binding = self.directory_config(server, read_only)?;
+        self.with_runtime(|runtime| {
+            Ok(runtime.with_directory_mount(server, &binding, expected, action)?)
+        })
+    }
+
+    pub fn unmount_directory_if_current(&self, mounted: &MountState) -> Result<(), ServiceError> {
+        self.with_runtime(|runtime| Ok(runtime.unmount_current(&mounted.server_id, Some(mounted))?))
+    }
+
+    fn directory_config(
+        &self,
+        server: &ServerConfig,
+        read_only: bool,
+    ) -> Result<DirectoryMountConfig, ServiceError> {
+        if !is_native_directory_profile(server, &self.paths) {
+            return Err(RuntimeError::IdentityUnverified.into());
+        }
+        let default = directories::BaseDirs::new().map(|d| d.home_dir().join(".ssh/known_hosts"));
+        let path = select_known_hosts_for_marker(
+            Some(&self.paths.known_hosts()),
+            None,
+            default.as_deref().unwrap_or(Path::new("")),
+            &known_hosts_marker(&server.host, &server.port),
+        )
+        .ok_or(RcloneConfigError::MissingHostKeyBinding)?;
+        Ok(DirectoryMountConfig::new(server, &path, read_only)?)
+    }
+
+    fn mount_with_access(
+        &self,
+        server: &ServerConfig,
+        settings: &Settings,
+        read_only: Option<bool>,
+    ) -> Result<MountState, ServiceError> {
         let external_ssh = self.interactive_ssh_arguments(server)?;
         let rclone = resolve_rclone(&self.paths, &self.app_root, None)?
             .ok_or(ServiceError::RcloneMissing)?;
-        let prepared_server = self.prepare_server_credentials(server)?;
-        let (effective_server, trusted_hosts) =
-            self.ensure_remote(&prepared_server, external_ssh.as_deref())?;
+        let (prepared_server, effective_server, trusted_hosts, binding) =
+            if let Some(read_only) = read_only {
+                // This entry uses the existing enrolled identity and trust record;
+                // it must not trigger key enrollment, trust discovery or a transport fallback.
+                let binding = self.directory_config(server, read_only)?;
+                (server.clone(), server.clone(), None, Some(binding))
+            } else {
+                let prepared = self.prepare_server_credentials(server)?;
+                let (effective, trust) = self.ensure_remote(&prepared, external_ssh.as_deref())?;
+                let binding = if is_native_directory_profile(&effective, &self.paths) {
+                    Some(DirectoryMountConfig::new(
+                        &effective,
+                        trust
+                            .as_deref()
+                            .ok_or(RcloneConfigError::MissingHostKeyBinding)?,
+                        false,
+                    )?)
+                } else {
+                    None
+                };
+                (prepared, effective, trust, binding)
+            };
 
         let home = directories::BaseDirs::new()
             .map(|directories| directories.home_dir().to_owned())
@@ -111,11 +197,14 @@ impl MountService {
         self.reserve_recorded_mountpoints(&mut allocator, &server.id);
         let retry_automatic = matches!(server.mountpoint.trim(), "" | HOME_MOUNTPOINT_VALUE)
             || server.mountpoint.eq_ignore_ascii_case("auto");
-        let cache_dir = if settings.cache_root.as_os_str().is_empty() {
+        let mut cache_dir = if settings.cache_root.as_os_str().is_empty() {
             self.paths.mount_cache_dir(server.remote_name())
         } else {
             expand_home_path(&settings.cache_root).join(server.remote_name())
         };
+        if let Some(binding) = &binding {
+            cache_dir.push(&binding.cache_key);
+        }
 
         let result = self.with_runtime(|runtime| {
             loop {
@@ -125,20 +214,24 @@ impl MountService {
                         message: error.to_string(),
                     }
                 })?;
-                match runtime.mount(MountRequest {
-                    server: &prepared_server,
-                    settings,
-                    rclone: &rclone.path,
-                    mountpoint: &mountpoint,
-                    cache_dir: &cache_dir,
-                }) {
+                match runtime.mount_with_binding(
+                    MountRequest {
+                        server: &prepared_server,
+                        settings,
+                        rclone: &rclone.path,
+                        mountpoint: &mountpoint,
+                        cache_dir: &cache_dir,
+                    },
+                    binding.as_ref(),
+                ) {
                     Err(RuntimeError::MountpointReserved(_)) if retry_automatic => continue,
                     result => return result.map_err(ServiceError::from),
                 }
             }
         });
         self.finish_secret_use(server, &result)?;
-        if effective_server.connection_method == ConnectionMethod::Native
+        if read_only.is_none()
+            && effective_server.connection_method == ConnectionMethod::Native
             && matches!(&result, Err(ServiceError::Runtime(RuntimeError::NotReady { tail, .. })) if host_key_mismatch(tail))
         {
             let review = self.review_host_key(
@@ -578,6 +671,24 @@ impl MountService {
     }
 }
 
+fn is_native_directory_profile(server: &ServerConfig, paths: &AppPaths) -> bool {
+    server.source == ConnectionSource::SaiCluster.as_str()
+        && server.connection_method == ConnectionMethod::Native
+        && server.auth == AuthMethod::Key
+        && !server.host.is_empty()
+        && !server.user.is_empty()
+        && Path::new(&server.key_file).is_absolute()
+        && Path::new(&server.key_file).starts_with(paths.data_dir.join("sai-keys"))
+        && server.key_pass_credential.is_empty()
+        && server.key_pass_obscured.is_empty()
+        && server.password_credential.is_empty()
+        && server.password_obscured.is_empty()
+        && !server.ssh_config_managed
+        && server.mode == "manual"
+        && !server.id.is_empty()
+        && server.remote_path.starts_with('/')
+}
+
 pub fn relative_refresh_dir(requested: &str, mountpoint: &str, windows: bool) -> Option<String> {
     let normalize = |value: &str| {
         normalize_explorer_refresh_path(value, windows)
@@ -710,6 +821,65 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_sai_mount_launches_the_same_write_binding_as_a_directory_link() {
+        let temp = tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: temp.path().join("config"),
+            cache_dir: temp.path().join("cache"),
+            state_dir: temp.path().join("state"),
+            data_dir: temp.path().join("data"),
+        };
+        let app = temp.path().join("app");
+        let binary = app.join("bin/rclone");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        // Capture the actual child options and config without starting a filesystem.
+        fs::write(&binary, b"#!/bin/sh\nprintf '%s\\n' \"$@\"\ncat \"$2\"\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let digest = crate::rclone_binary::file_sha256(&binary).unwrap();
+        fs::write(binary.with_file_name("rclone.sha256"), digest).unwrap();
+        let key_file = paths.data_dir.join("sai-keys/account/id_ed25519");
+        let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::random(
+            &mut rand_core::OsRng,
+        ));
+        crate::storage::atomic_write(
+            &key_file,
+            key.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
+        )
+        .unwrap();
+        crate::storage::atomic_write(&paths.known_hosts(), b"storage.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti\n").unwrap();
+        let server = ServerConfig {
+            id: "project".into(),
+            source: ConnectionSource::SaiCluster.as_str().into(),
+            connection_method: ConnectionMethod::Native,
+            auth: AuthMethod::Key,
+            host: "storage.example".into(),
+            user: "researcher".into(),
+            key_file: key_file.display().to_string(),
+            remote_path: "/project".into(),
+            mountpoint: temp.path().join("drive").display().to_string(),
+            ..Default::default()
+        };
+        let service = MountService::new(paths.clone(), app);
+        let link = service.directory_config(&server, false).unwrap();
+        assert!(matches!(
+            service.mount(&server, &Settings::default()),
+            Err(ServiceError::Runtime(RuntimeError::NotReady { .. }))
+        ));
+        let argv_and_config = fs::read_to_string(paths.mount_log(server.remote_name())).unwrap();
+        let cache_dir = paths
+            .mount_cache_dir(server.remote_name())
+            .join(&link.cache_key);
+        assert!(
+            argv_and_config
+                .lines()
+                .any(|arg| Path::new(arg) == cache_dir)
+        );
+        assert!(argv_and_config.contains(&link.content));
+        assert!(!argv_and_config.lines().any(|arg| arg == "--read-only"));
+    }
 
     #[cfg(unix)]
     #[test]
