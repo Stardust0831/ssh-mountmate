@@ -1,5 +1,6 @@
 use super::*;
 use rustix::fs::{StatFs, fstatfs};
+use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
@@ -104,23 +105,30 @@ pub(super) fn open_root(
         return Err(changed());
     }
     let info = fstatfs(&file)?;
-    let path = path.canonicalize()?;
-    if field(&info.f_mntonname) != path.as_os_str().as_bytes()
-        || !matching_source(
-            &file,
-            field(&info.f_fstypename),
-            field(&info.f_mntfromname),
-            device,
-            backend,
-            label,
-        )
-    {
+    if !matching_source(
+        &file,
+        field(&info.f_fstypename),
+        field(&info.f_mntfromname),
+        device,
+        backend,
+        label,
+    ) {
+        return Err(changed());
+    }
+    // A firmlink can give the same root a different spelling in statfs.
+    let mounted_at = field(&info.f_mntonname);
+    if mounted_at.is_empty() || mounted_at.len() + 1 == info.f_mntonname.len() {
+        return Err(changed());
+    }
+    let reported_root = unix_open(Path::new(OsStr::from_bytes(mounted_at)))?;
+    let root_identity = identity(&file, &info)?;
+    if identity(&reported_root, &fstatfs(&reported_root)?)? != root_identity {
         return Err(changed());
     }
     Ok(MountedRoot {
-        identity: identity(&file, &info)?,
+        identity: root_identity,
         file,
-        path,
+        path: path.to_owned(),
     })
 }
 

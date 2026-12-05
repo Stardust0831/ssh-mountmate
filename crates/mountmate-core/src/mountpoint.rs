@@ -147,7 +147,11 @@ pub fn system_mountpoint_ready(path: &Path) -> bool {
     {
         linux_mountpoint_in_table(path).unwrap_or_else(|| unix_device_changed(path))
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_mount_status(path).is_some_and(|status| status & libc::DIR_MNTSTATUS_MNTPOINT != 0)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         unix_device_changed(path)
     }
@@ -162,7 +166,11 @@ pub(crate) fn system_mountpoint_absent(path: &Path) -> bool {
         }
         matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        macos_mount_status(path) == Some(0)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let target = match path.canonicalize() {
             Ok(target) => target,
@@ -172,27 +180,51 @@ pub(crate) fn system_mountpoint_absent(path: &Path) -> bool {
         {
             linux_mountpoint_in_table(&target) == Some(false)
         }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            rustix::fs::statfs(&target).is_ok_and(|info| {
-                let Some(end) = info.f_mntonname.iter().position(|&c| c == 0) else {
-                    return false;
-                };
-                if end == 0 || end + 1 == info.f_mntonname.len() {
-                    return false;
-                }
-                let bytes: Vec<u8> = info.f_mntonname[..end].iter().map(|&c| c as u8).collect();
-                let mounted_at = Path::new(std::ffi::OsStr::from_bytes(&bytes));
-                target != mounted_at && target.starts_with(mounted_at)
-            })
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(target_os = "linux"))]
         {
             let _ = target;
             false
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mount_status(path: &Path) -> Option<u32> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::AsRawFd;
+
+    let directory = match open(
+        path,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(directory) => directory,
+        Err(rustix::io::Errno::NOENT) => return Some(0),
+        Err(_) => return None,
+    };
+    // Darwin reports this bit on the directory vnode, including across APFS firmlinks.
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: 0,
+        dirattr: libc::ATTR_DIR_MOUNTSTATUS,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // A single fixed-width directory attribute follows the result length.
+    let mut result = [0u32; 2];
+    let size = size_of_val(&result);
+    let rc = unsafe {
+        libc::fgetattrlist(
+            directory.as_raw_fd(),
+            (&raw mut attrs).cast(),
+            result.as_mut_ptr().cast(),
+            size,
+            0,
+        )
+    };
+    (rc == 0 && result[0] as usize == size).then_some(result[1])
 }
 
 #[cfg(target_os = "linux")]
@@ -221,7 +253,7 @@ fn decode_mountinfo_path(value: &str) -> PathBuf {
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn unix_device_changed(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
@@ -871,6 +903,21 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_distinguishes_a_volume_root_from_a_directory_on_the_data_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(system_mountpoint_absent(temp.path()));
+        assert!(!system_mountpoint_ready(temp.path()));
+        assert!(system_mountpoint_absent(&temp.path().join("unused")));
+        assert!(system_mountpoint_ready(Path::new("/")));
+        assert!(!system_mountpoint_absent(Path::new("/")));
+
+        let file = temp.path().join("file");
+        std::fs::write(&file, []).unwrap();
+        assert!(!system_mountpoint_absent(&file));
+    }
 
     #[derive(Default)]
     struct FakeProbe {
