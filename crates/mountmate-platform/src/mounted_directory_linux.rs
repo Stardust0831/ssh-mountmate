@@ -12,8 +12,8 @@ use mountmate_core::mounted_directory::MountedDirectory;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 use zbus::{
-    Connection, Proxy,
-    proxy::{Builder, CacheProperties},
+    Connection, MatchRule, MessageStream,
+    message::Type,
     zvariant::{Fd, OwnedObjectPath, OwnedValue, Value},
 };
 
@@ -63,27 +63,24 @@ async fn open(
         .unique_name()
         .ok_or_else(|| io::Error::other("session bus has no sender"))?;
     let token = Uuid::new_v4().simple().to_string();
-    let request_path = format!(
+    let mut handle = OwnedObjectPath::try_from(format!(
         "{DESKTOP}/request/{}/{}",
         sender.trim_start_matches(':').replace('.', "_"),
         token
-    );
-    // The portal can emit Response before OpenFile returns its request handle.
-    // Subscribe to our predicted path first, and accept only the portal sender.
-    let request = Builder::<Proxy<'_>>::new(&bus)
-        .destination(SERVICE)
-        .map_err(io::Error::other)?
-        .path(request_path.as_str())
-        .map_err(io::Error::other)?
-        .interface(REQUEST)
-        .map_err(io::Error::other)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(io::Error::other)?;
+    ))
+    .map_err(io::Error::other)?;
+    let mut recipient = SERVICE.to_owned();
     let outcome = wait(active, deadline, async {
-        let mut signals = request
-            .receive_signal("Response")
+        // Subscribe before OpenFile to retain early signals, including on an
+        // older portal's chosen handle. Bind each response to the method reply.
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(SERVICE)
+            .and_then(|r| r.interface(REQUEST))
+            .and_then(|r| r.member("Response"))
+            .map_err(io::Error::other)?
+            .build();
+        let mut signals = MessageStream::for_match_rule(rule, &bus, None)
             .await
             .map_err(io::Error::other)?;
         if !active.load(Ordering::Acquire) {
@@ -100,19 +97,22 @@ async fn open(
             )
             .await
             .map_err(io::Error::other)?;
-        let handle: OwnedObjectPath = reply.body().deserialize().map_err(io::Error::other)?;
-        if handle.as_str() != request_path {
-            return Err(io::Error::other(
-                "desktop portal returned a different request",
-            ));
+        let header = reply.header();
+        let responder = header
+            .sender()
+            .ok_or_else(|| io::Error::other("desktop portal reply has no sender"))?;
+        recipient = responder.as_str().to_owned();
+        handle = reply.body().deserialize().map_err(io::Error::other)?;
+        while let Some(signal) = signals.next().await {
+            let signal = signal.map_err(io::Error::other)?;
+            let header = signal.header();
+            if header.sender() == Some(responder) && header.path() == Some(&*handle) {
+                let (code, _): (u32, HashMap<String, OwnedValue>) =
+                    signal.body().deserialize().map_err(io::Error::other)?;
+                return Ok(code);
+            }
         }
-        let response = signals
-            .next()
-            .await
-            .ok_or_else(|| io::Error::other("desktop portal disconnected"))?;
-        let (code, _): (u32, HashMap<String, OwnedValue>) =
-            response.body().deserialize().map_err(io::Error::other)?;
-        Ok(code)
+        Err(io::Error::other("desktop portal disconnected"))
     })
     .await;
     match outcome {
@@ -122,7 +122,17 @@ async fn open(
             "desktop portal could not open the directory",
         )),
         Err(error) => {
-            let _ = timeout(Duration::from_secs(1), request.call_noreply("Close", &())).await;
+            let _ = timeout(
+                Duration::from_secs(1),
+                bus.call_method(
+                    Some(recipient.as_str()),
+                    handle.as_str(),
+                    Some(REQUEST),
+                    "Close",
+                    &(),
+                ),
+            )
+            .await;
             Err(error)
         }
     }
