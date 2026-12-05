@@ -395,7 +395,7 @@ fn run() -> Result<(), String> {
                     &Platform,
                     VERSION,
                     move |command| {
-                        diagnostic_trace("ipc-server received a command");
+                        diagnostic_trace(&format!("ipc-server received {command:?}"));
                         let _ = command_sender.send_blocking(command);
                     },
                 )
@@ -2008,7 +2008,7 @@ impl App {
                 }
             }
             Message::AppCommand(command) => {
-                diagnostic_trace("app received a command");
+                diagnostic_trace(&format!("app received {command:?}"));
                 return self.handle_app_command(command);
             }
             Message::DirectoryLink(message) => {

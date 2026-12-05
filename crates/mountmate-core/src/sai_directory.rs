@@ -8,12 +8,18 @@ use url::Url;
 #[error("Invalid SAI directory link")]
 pub struct InvalidSaiDirectory;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Coordinates")]
 pub struct SaiDirectory {
     site_id: String,
     root: String,
     subpath: String,
+}
+
+impl std::fmt::Debug for SaiDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaiDirectory")
+    }
 }
 
 #[derive(Deserialize)]
@@ -185,6 +191,7 @@ mod tests {
         assert_eq!(target.root(), ROOT);
         assert_eq!(target.subpath(), "caf\u{e9}/team + %2F");
         let command = AppCommand::OpenSaiDirectory(target);
+        assert_eq!(format!("{command:?}"), "OpenSaiDirectory(SaiDirectory)");
         let encoded = serde_json::to_string(&command).unwrap();
         assert_eq!(
             serde_json::from_str::<AppCommand>(&encoded).unwrap(),
