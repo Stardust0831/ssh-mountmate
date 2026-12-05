@@ -1,12 +1,6 @@
-use std::{
-    collections::HashMap,
-    future::Future,
-    io,
-    os::fd::AsFd,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::{collections::HashMap, future::Future, io, os::fd::AsFd, time::Duration};
 
+use super::DirectoryDispatch;
 use futures_lite::StreamExt;
 use mountmate_core::mounted_directory::MountedDirectory;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -22,40 +16,45 @@ const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 const REQUEST: &str = "org.freedesktop.portal.Request";
 
 async fn wait<T>(
-    active: &AtomicBool,
+    dispatch: &DirectoryDispatch,
     deadline: Instant,
     action: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
     let cancelled = async {
-        while active.load(Ordering::Acquire) {
+        while !dispatch.is_cancelled() {
             sleep(Duration::from_millis(75)).await;
         }
     };
     tokio::select! {
         biased;
+        // A terminal response already delivered by the desktop determines whether
+        // it is safe to roll back the mount, even when cancellation is also ready.
+        result = action => result,
         () = cancelled => Err(io::ErrorKind::Interrupted.into()),
         () = sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
-        result = action => result,
     }
 }
 
-pub(super) fn open_folder(directory: &MountedDirectory, active: &AtomicBool) -> io::Result<()> {
+pub(super) fn open_folder(
+    directory: &MountedDirectory,
+    dispatch: &DirectoryDispatch,
+) -> io::Result<()> {
     // The caller holds the observed mount on a blocking worker.
     tokio::runtime::Handle::try_current()
         .map_err(io::Error::other)?
         .block_on(open(
             directory,
-            active,
+            dispatch,
             Instant::now() + Duration::from_secs(30),
         ))
 }
 
 async fn open(
     directory: &MountedDirectory,
-    active: &AtomicBool,
+    dispatch: &DirectoryDispatch,
     deadline: Instant,
 ) -> io::Result<()> {
-    let bus = wait(active, deadline, async {
+    let bus = wait(dispatch, deadline, async {
         Connection::session().await.map_err(io::Error::other)
     })
     .await?;
@@ -70,7 +69,8 @@ async fn open(
     ))
     .map_err(io::Error::other)?;
     let mut recipient = SERVICE.to_owned();
-    let outcome = wait(active, deadline, async {
+    let mut sent = false;
+    let outcome = wait(dispatch, deadline, async {
         // Subscribe before OpenFile to retain early signals, including on an
         // older portal's chosen handle. Bind each response to the method reply.
         let rule = MatchRule::builder()
@@ -83,18 +83,19 @@ async fn open(
         let mut signals = MessageStream::for_match_rule(rule, &bus, None)
             .await
             .map_err(io::Error::other)?;
-        if !active.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
         let options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
-        let reply = bus
-            .call_method(
-                Some(SERVICE),
-                DESKTOP,
-                Some("org.freedesktop.portal.OpenURI"),
-                "OpenFile",
-                &("", Fd::from(directory.file().as_fd()), options),
-            )
+        let body = ("", Fd::from(directory.file().as_fd()), options);
+        let reply = dispatch
+            .dispatch(|| {
+                sent = true;
+                bus.call_method(
+                    Some(SERVICE),
+                    DESKTOP,
+                    Some("org.freedesktop.portal.OpenURI"),
+                    "OpenFile",
+                    &body,
+                )
+            })?
             .await
             .map_err(io::Error::other)?;
         let header = reply.header();
@@ -116,12 +117,12 @@ async fn open(
     })
     .await;
     match outcome {
-        Ok(0) if active.load(Ordering::Acquire) => Ok(()),
-        Ok(0 | 1) => Err(io::ErrorKind::Interrupted.into()),
+        Ok(0) => Ok(()),
+        Ok(1) => Err(io::ErrorKind::Interrupted.into()),
         Ok(_) => Err(io::Error::other(
             "desktop portal could not open the directory",
         )),
-        Err(error) => {
+        Err(error) if sent => {
             let _ = timeout(
                 Duration::from_secs(1),
                 bus.call_method(
@@ -135,5 +136,28 @@ async fn open(
             .await;
             Err(error)
         }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delivered_portal_result_survives_late_cancellation() {
+        let request = DirectoryDispatch::default();
+        request.dispatch(|| ()).unwrap();
+        request.cancel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let delivered = wait(&request, deadline, std::future::ready(Ok(0_u32))).await;
+        assert_eq!(delivered.unwrap(), 0);
+        let pending = wait(
+            &request,
+            deadline,
+            std::future::pending::<io::Result<u32>>(),
+        )
+        .await;
+        assert_eq!(pending.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 }

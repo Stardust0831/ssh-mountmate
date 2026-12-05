@@ -6,10 +6,10 @@ use mountmate_core::runtime::RuntimeError;
 use mountmate_core::sai_directory::SaiDirectory;
 use mountmate_core::service::{MountService, ServiceError};
 use mountmate_core::storage;
+use mountmate_platform::DirectoryDispatch;
 use mountmate_sai::{AuthorizedDirectory, Error, MountRole, Session};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenError {
@@ -19,6 +19,7 @@ pub(crate) enum OpenError {
     MissingKey,
     MissingConnection,
     Remount,
+    UnverifiedVolume,
     Mount,
     NotDirectory,
     Cleanup,
@@ -52,6 +53,10 @@ impl OpenError {
                 "Finish any transfers, unmount the existing drive in MountMate, then open the directory link again.",
                 "请先完成传输，在 MountMate 中卸载原挂载，再打开目录链接。",
             ),
+            Self::UnverifiedVolume => (
+                "MountMate could not identify the mounted volume. Check the drive in Connections.",
+                "无法确认挂载卷的身份，请在连接列表检查该挂载。",
+            ),
             Self::NotDirectory => (
                 "The requested folder could not be opened inside this mount.",
                 "无法在此挂载内打开请求的目录。",
@@ -79,16 +84,19 @@ impl From<ServiceError> for OpenError {
     fn from(value: ServiceError) -> Self {
         match value {
             ServiceError::Runtime(RuntimeError::DirectoryRemountRequired) => Self::Remount,
+            ServiceError::Runtime(RuntimeError::DirectoryRootUnverified) => Self::UnverifiedVolume,
+            ServiceError::Runtime(RuntimeError::DirectoryStartupCleanup { .. }) => Self::Cleanup,
             _ => Self::Mount,
         }
     }
 }
 
-fn check_active(active: &AtomicBool) -> Result<(), OpenError> {
-    active
-        .load(Ordering::Acquire)
-        .then_some(())
-        .ok_or(OpenError::Cancelled)
+fn check_active(dispatch: &DirectoryDispatch) -> Result<(), OpenError> {
+    if dispatch.is_cancelled() {
+        Err(OpenError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 fn select_mapping(
@@ -143,7 +151,7 @@ pub(crate) async fn open(
     request: SaiDirectory,
     paths: AppPaths,
     app_root: PathBuf,
-    active: Arc<AtomicBool>,
+    active: Arc<DirectoryDispatch>,
 ) -> Result<(), OpenError> {
     check_active(&active)?;
     let (grant, key) = current_access(&session, &request, &paths).await?;
@@ -168,6 +176,9 @@ pub(crate) async fn open(
 
     let result = async {
         check_active(&active)?;
+        if mount.mount_identity.is_none() {
+            return Err(OpenError::UnverifiedVolume);
+        }
         let (current, current_key) = current_access(&session, &request, &paths).await?;
         if current != grant
             || current_key != key
@@ -178,9 +189,9 @@ pub(crate) async fn open(
         let service = service.clone();
         let expected = mount.clone();
         tokio::task::spawn_blocking(move || {
-            service.with_directory_mount(&target, read_only, &expected, |mountpoint| {
+            service.with_directory_mount(&target, read_only, &expected, |root| {
                 check_active(&active)?;
-                mountmate_platform::open_mounted_directory(mountpoint, &request, &active).map_err(
+                mountmate_platform::open_mounted_directory(root, &request, &active).map_err(
                     |error| match error.kind() {
                         std::io::ErrorKind::Interrupted => OpenError::Cancelled,
                         _ => OpenError::NotDirectory,

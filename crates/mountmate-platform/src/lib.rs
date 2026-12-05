@@ -6,7 +6,7 @@ use thiserror::Error;
 mod browser;
 pub use browser::open_browser;
 mod mounted_directory;
-pub use mounted_directory::open_mounted_directory;
+pub use mounted_directory::{DirectoryDispatch, open_mounted_directory};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalProgressState {

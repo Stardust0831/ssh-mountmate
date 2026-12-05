@@ -113,6 +113,7 @@ mod tests {
             process_started_at: Some(100),
             rclone: PathBuf::from("rclone"),
             mount_backend: MountBackend::Fuse,
+            mount_identity: None,
         }
     }
 

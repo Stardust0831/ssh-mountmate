@@ -419,6 +419,7 @@ mod tests {
             process_started_at: Some(100),
             rclone: PathBuf::from("C:/Tools/rclone.exe"),
             mount_backend: crate::MountBackend::Fuse,
+            mount_identity: None,
         }
     }
 

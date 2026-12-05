@@ -531,6 +531,10 @@ impl MountPlatform {
 
 impl MountCommand<'_> {
     pub fn build(&self) -> Vec<String> {
+        self.build_with_volume(self.server.display_name())
+    }
+
+    pub(crate) fn build_with_volume(&self, volume: &str) -> Vec<String> {
         let cache_mode = self.server.effective_cache_mode(self.settings);
         let backend = self
             .platform
@@ -557,7 +561,7 @@ impl MountCommand<'_> {
             "--log-file".into(),
             self.log_path.display().to_string(),
             "--volname".into(),
-            self.server.display_name().into(),
+            volume.into(),
             "--vfs-cache-mode".into(),
             cache_mode.into(),
             "--transfers".into(),

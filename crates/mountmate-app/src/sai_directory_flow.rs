@@ -2,9 +2,9 @@ use crate::{i18n::Locale, sai_directory_open, sai_setup};
 use iced::widget::{button, column, container, row, text};
 use iced::{Element, Fill, Task};
 use mountmate_core::{paths::AppPaths, sai_directory::SaiDirectory};
+use mountmate_platform::DirectoryDispatch;
 use mountmate_sai::{Client, Error, Login, Session};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
 pub(super) enum Message {
@@ -27,7 +27,7 @@ enum Phase {
 
 struct Request {
     directory: SaiDirectory,
-    active: Arc<AtomicBool>,
+    active: Arc<DirectoryDispatch>,
     phase: Phase,
     signed_in: bool,
 }
@@ -62,7 +62,7 @@ impl State {
         self.clear_request();
         self.request = Some(Request {
             directory,
-            active: Arc::new(AtomicBool::new(true)),
+            active: Arc::new(DirectoryDispatch::default()),
             phase: editor_login.map_or(Phase::Starting, Phase::EditorLogin),
             signed_in: editor_login.is_some(),
         });
@@ -115,7 +115,7 @@ impl State {
 
     fn clear_request(&mut self) {
         if let Some(request) = self.request.take() {
-            request.active.store(false, Ordering::SeqCst);
+            request.active.cancel();
         }
         if let Some(handle) = self.authorization.take() {
             handle.abort();
@@ -360,7 +360,7 @@ mod tests {
         let _ = flow.begin(first, &paths, None);
         assert_eq!(flow.generation, old);
         let _ = flow.begin(directory("second"), &paths, None);
-        assert!(!fence.load(Ordering::SeqCst));
+        assert!(fence.is_cancelled());
         let _ = flow.update(Message::Cancel(old), &paths, Locale::English);
         let _ = flow.update(
             Message::Authorized(old, Err(Error::Denied)),
@@ -418,7 +418,7 @@ mod tests {
         let mut flow = State {
             request: Some(Request {
                 directory: directory("expired"),
-                active: Arc::new(AtomicBool::new(true)),
+                active: Arc::new(DirectoryDispatch::default()),
                 phase: Phase::Opening,
                 signed_in: false,
             }),
@@ -451,7 +451,7 @@ mod tests {
         let active = flow.request.as_ref().unwrap().active.clone();
         flow.workers = 1;
         assert!(!flow.request_exit());
-        assert!(!active.load(Ordering::SeqCst));
+        assert!(active.is_cancelled());
         let _ = flow.begin(directory("two"), &paths, None);
         assert!(flow.request.is_none());
         let _ = flow.update(

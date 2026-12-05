@@ -145,21 +145,71 @@ pub fn system_mountpoint_ready(path: &Path) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let expected = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
-            return unix_device_changed(path);
-        };
-        mountinfo.lines().any(|line| {
-            line.split_whitespace()
-                .nth(4)
-                .map(decode_mountinfo_path)
-                .is_some_and(|candidate| candidate == expected || candidate == path)
-        })
+        linux_mountpoint_in_table(path).unwrap_or_else(|| unix_device_changed(path))
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         unix_device_changed(path)
     }
+}
+
+/// A failed readiness probe is not evidence that it is safe to stop a mounting process.
+pub(crate) fn system_mountpoint_absent(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(drive) = windows_drive(&path.to_string_lossy()) {
+            return windows_drive_occupancy().is_ok_and(|mask| !drive_is_occupied(mask, drive));
+        }
+        matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+    #[cfg(unix)]
+    {
+        let target = match path.canonicalize() {
+            Ok(target) => target,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            linux_mountpoint_in_table(&target) == Some(false)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            rustix::fs::statfs(&target).is_ok_and(|info| {
+                let name = info
+                    .f_mntonname
+                    .split(|&c| c == 0)
+                    .next()
+                    .unwrap_or_default();
+                !name.is_empty()
+                    && !name.iter().map(|&c| c as u8).eq(target
+                        .as_os_str()
+                        .as_bytes()
+                        .iter()
+                        .copied())
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = target;
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mountpoint_in_table(path: &Path) -> Option<bool> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    if table.is_empty() {
+        return None;
+    }
+    for line in table.lines() {
+        if decode_mountinfo_path(line.split_whitespace().nth(4)?) == path {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(target_os = "linux")]

@@ -126,7 +126,7 @@ impl MountService {
         server: &ServerConfig,
         read_only: bool,
         expected: &MountState,
-        action: impl FnOnce(&Path) -> T,
+        action: impl FnOnce(&crate::mounted_directory::MountedRoot) -> T,
     ) -> Result<T, ServiceError> {
         let binding = self.directory_config(server, read_only)?;
         self.with_runtime(|runtime| {

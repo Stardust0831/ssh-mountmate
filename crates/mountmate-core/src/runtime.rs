@@ -16,6 +16,7 @@ use sysinfo::{
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::mounted_directory::MountedRoot;
 use crate::mountpoint::{MountpointError, path_key, prepare_mountpoint, system_mountpoint_ready};
 use crate::paths::AppPaths;
 use crate::process::{MountStatus, argv_matches_state};
@@ -60,6 +61,15 @@ pub enum RuntimeError {
         "this mount predates directory-link verification; unmount it in MountMate and reopen the link"
     )]
     DirectoryRemountRequired,
+    #[error("the operating system could not verify the mounted directory")]
+    DirectoryRootUnverified,
+    #[error("{startup}; could not safely clean up PID {pid} at {mountpoint}: {cleanup}")]
+    DirectoryStartupCleanup {
+        pid: u32,
+        mountpoint: PathBuf,
+        startup: Box<RuntimeError>,
+        cleanup: Box<RuntimeError>,
+    },
     #[error("mount process stopped but {0} is still mounted")]
     MountpointStillReady(PathBuf),
     #[error(transparent)]
@@ -256,6 +266,17 @@ impl RcControl for HttpRcControl {
 pub trait MountpointControl {
     fn prepare(&self, path: &Path) -> Result<(), MountpointError>;
     fn is_ready(&self, path: &Path) -> bool;
+    fn is_unmounted(&self, path: &Path) -> bool {
+        crate::mountpoint::system_mountpoint_absent(path)
+    }
+    fn open_directory_root(
+        &self,
+        state: &MountState,
+        device: &str,
+        volume: &str,
+    ) -> std::io::Result<MountedRoot> {
+        MountedRoot::open(&state.mountpoint, device, state.mount_backend, volume)
+    }
 }
 
 pub struct SystemMountpointControl;
@@ -355,7 +376,9 @@ impl<'a> MountRuntime<'a> {
             &self.paths.mount_allocation_lock(),
             Duration::from_secs(180),
         )?;
-        if self.mountpoint_reserved_by_other(&server.id, request.mountpoint) {
+        if self.mountpoint_reserved_by_other(&server.id, request.mountpoint)
+            || (binding.is_some() && self.mountpoints.is_ready(request.mountpoint))
+        {
             return Err(RuntimeError::MountpointReserved(
                 request.mountpoint.to_owned(),
             ));
@@ -400,6 +423,11 @@ impl<'a> MountRuntime<'a> {
         } else {
             self.paths.rclone_config()
         };
+        let instance = binding.map(|_| Uuid::new_v4());
+        let label = instance
+            .filter(|_| self.platform == MountPlatform::Macos)
+            .map(|id| format!("{} [{:016x}]", server.display_name(), id.as_u64_pair().0));
+        let volume = label.as_deref().unwrap_or_else(|| server.display_name());
         let mut command = MountCommand {
             rclone: request.rclone,
             config: &config,
@@ -413,7 +441,17 @@ impl<'a> MountRuntime<'a> {
             rc_htpasswd: &rc_htpasswd,
             platform: self.platform,
         }
-        .build();
+        .build_with_volume(volume);
+        // rclone's native device identity distinguishes two live mounts of the same remote.
+        let device = instance.map(|instance| {
+            let device = instance.to_string();
+            command.extend(["--devname".into(), device.clone()]);
+            if self.windows {
+                let serial = instance.as_fields().0.max(1);
+                command.extend(["--option".into(), format!("VolumeSerialNumber={serial:x}")]);
+            }
+            device
+        });
         if binding.is_some_and(|binding| binding.read_only) {
             command.push("--read-only".into());
         }
@@ -447,31 +485,27 @@ impl<'a> MountRuntime<'a> {
             phase: MountPhase::Starting,
             process_started_at,
             rclone: request.rclone.to_owned(),
+            mount_identity: None,
             mount_backend: self
                 .platform
                 .effective_backend(request.settings.macos_mount_backend),
         };
+        let scoped_argv = binding.map(|_| arguments);
         if let Err(error) = self.save_state(&state) {
-            let _ = self.stop_if_owned(&state);
-            let _ = self.remove_state(&server.id);
-            return Err(error);
+            return Err(self.failed_start(&state, error, scoped_argv));
         }
         drop(allocation_lock);
-        if !self.wait_until_ready(&state) {
-            if self.stop_if_owned(&state) {
-                self.remove_state(&server.id)?;
-            }
-            return Err(RuntimeError::NotReady {
+        let scope = device.as_deref().map(|dev| (dev, volume));
+        if !self.wait_until_ready(&mut state, scope) {
+            let error = RuntimeError::NotReady {
                 log: state.log.clone(),
                 tail: log_tail_since(&state.log, 24, log_start),
-            });
+            };
+            return Err(self.failed_start(&state, error, scoped_argv));
         }
         state.phase = MountPhase::Mounted;
         if let Err(error) = self.save_state(&state) {
-            if self.stop_if_owned(&state) {
-                let _ = self.remove_state(&server.id);
-            }
-            return Err(error);
+            return Err(self.failed_start(&state, error, scoped_argv));
         }
         Ok(state)
     }
@@ -497,6 +531,7 @@ impl<'a> MountRuntime<'a> {
         let _lock =
             FileLock::acquire(&self.paths.mount_lock(&server.id), Duration::from_secs(180))?;
         self.directory_mount_locked(server, binding)
+            .map(|observed| observed.map(|(state, _)| state))
     }
 
     pub(crate) fn with_directory_mount<T>(
@@ -504,21 +539,24 @@ impl<'a> MountRuntime<'a> {
         server: &ServerConfig,
         binding: &DirectoryMountConfig,
         expected: &MountState,
-        action: impl FnOnce(&Path) -> T,
+        action: impl FnOnce(&MountedRoot) -> T,
     ) -> Result<T, RuntimeError> {
         let _lock =
             FileLock::acquire(&self.paths.mount_lock(&server.id), Duration::from_secs(180))?;
-        if self.directory_mount_locked(server, binding)?.as_ref() != Some(expected) {
+        let (state, root) = self
+            .directory_mount_locked(server, binding)?
+            .ok_or(RuntimeError::IdentityUnverified)?;
+        if state != *expected {
             return Err(RuntimeError::IdentityUnverified);
         }
-        Ok(action(&expected.mountpoint))
+        Ok(action(&root))
     }
 
     fn directory_mount_locked(
         &self,
         server: &ServerConfig,
         binding: &DirectoryMountConfig,
-    ) -> Result<Option<MountState>, RuntimeError> {
+    ) -> Result<Option<(MountState, MountedRoot)>, RuntimeError> {
         let Some(state) = self.load_state(&server.id)? else {
             return Ok(None);
         };
@@ -537,8 +575,6 @@ impl<'a> MountRuntime<'a> {
             || state.remote != server.remote_spec()
             || state.process_started_at != Some(process.started_at)
             || !argv_matches_state(args, &state, self.windows)
-            || !self.mountpoints.is_ready(&state.mountpoint)
-            || self.rc.process_id(&state) != Ok(state.pid)
         {
             return Err(RuntimeError::IdentityUnverified);
         }
@@ -566,11 +602,78 @@ impl<'a> MountRuntime<'a> {
         {
             return Err(RuntimeError::IdentityUnverified);
         }
-        Ok(Some(state))
+        let root = self.open_observed_root(&state, args)?;
+        let identity = state
+            .mount_identity
+            .as_ref()
+            .ok_or(RuntimeError::DirectoryRootUnverified)?;
+        if root.identity() != identity
+            || self.rc.process_id(&state) != Ok(state.pid)
+            || !self
+                .processes
+                .snapshot(state.pid)
+                .is_some_and(|live| live == process)
+        {
+            return Err(RuntimeError::IdentityUnverified);
+        }
+        let current = self.open_observed_root(&state, args)?;
+        if current.identity() != root.identity() {
+            return Err(RuntimeError::IdentityUnverified);
+        }
+        Ok(Some((state, root)))
+    }
+
+    fn open_observed_root(
+        &self,
+        state: &MountState,
+        args: &[String],
+    ) -> Result<MountedRoot, RuntimeError> {
+        let device = args
+            .windows(2)
+            .rfind(|pair| pair[0] == "--devname")
+            .ok_or(RuntimeError::DirectoryRemountRequired)?;
+        let volume = args
+            .windows(2)
+            .find(|pair| pair[0] == "--volname")
+            .ok_or(RuntimeError::IdentityUnverified)?;
+        self.mountpoints
+            .open_directory_root(state, &device[1], &volume[1])
+            .map_err(|_| RuntimeError::DirectoryRootUnverified)
     }
 
     pub fn unmount(&self, server_id: &str) -> Result<(), RuntimeError> {
         self.unmount_current(server_id, None)
+    }
+
+    fn failed_start(
+        &self,
+        state: &MountState,
+        error: RuntimeError,
+        argv: Option<&[String]>,
+    ) -> RuntimeError {
+        let Some(argv) = argv else {
+            if self.stop_if_owned(state)
+                && let Err(cleanup) = self.remove_state(&state.server_id)
+            {
+                return cleanup;
+            }
+            return error;
+        };
+        match self.unmount_locked(state, true, Some(argv)) {
+            Ok(()) => error,
+            Err(cleanup) => {
+                // The first atomic state write may itself have been the failure.
+                if !self.paths.state_file(&state.server_id).exists() {
+                    let _ = self.save_state(state);
+                }
+                RuntimeError::DirectoryStartupCleanup {
+                    pid: state.pid,
+                    mountpoint: state.mountpoint.clone(),
+                    startup: Box::new(error),
+                    cleanup: Box::new(cleanup),
+                }
+            }
+        }
     }
 
     pub(crate) fn unmount_current(
@@ -584,29 +687,61 @@ impl<'a> MountRuntime<'a> {
             return Ok(());
         }
         let state = current.ok_or_else(|| RuntimeError::NotRecorded(server_id.into()))?;
+        self.unmount_locked(&state, expected.is_some(), None)
+    }
+
+    fn unmount_locked(
+        &self,
+        state: &MountState,
+        scoped: bool,
+        startup_argv: Option<&[String]>,
+    ) -> Result<(), RuntimeError> {
+        let server_id = &state.server_id;
         let Some(snapshot) = self.processes.snapshot(state.pid) else {
-            if expected.is_some() && self.mountpoints.is_ready(&state.mountpoint) {
+            if scoped && !self.mountpoints.is_unmounted(&state.mountpoint) {
                 return Err(RuntimeError::IdentityUnverified);
             }
             self.remove_state(server_id)?;
             return Ok(());
         };
-        if expected.is_some() && state.process_started_at != Some(snapshot.started_at) {
+        if scoped && state.process_started_at != Some(snapshot.started_at) {
             return Err(RuntimeError::IdentityUnverified);
         }
-        if !start_time_matches(&state, &snapshot) {
+        if !start_time_matches(state, &snapshot) {
             self.remove_state(server_id)?;
             return Err(RuntimeError::PidReused);
         }
         let command_matches = snapshot
             .arguments
             .as_ref()
-            .is_some_and(|arguments| argv_matches_state(arguments, &state, self.windows));
-        let rc_matches = self.rc.process_id(&state) == Ok(state.pid);
-        if expected.is_some() && !(command_matches && rc_matches) {
+            .is_some_and(|arguments| argv_matches_state(arguments, state, self.windows));
+        let rc_matches = self.rc.process_id(state) == Ok(state.pid);
+        let unmounted = scoped && self.mountpoints.is_unmounted(&state.mountpoint);
+        let original_child = startup_argv.is_some_and(|expected| {
+            snapshot.arguments.as_deref().and_then(|args| args.get(1..)) == Some(expected)
+        });
+        if startup_argv.is_some() && !original_child {
             return Err(RuntimeError::IdentityUnverified);
         }
-        if !command_matches && !rc_matches {
+        if scoped && (!command_matches || (!rc_matches && !(unmounted && original_child))) {
+            return Err(RuntimeError::IdentityUnverified);
+        }
+        // Some rclone backends unmount by path on exit. Leave any replacement alone.
+        if scoped && !unmounted {
+            let args = snapshot
+                .arguments
+                .as_deref()
+                .ok_or(RuntimeError::IdentityUnverified)?;
+            let root = self.open_observed_root(state, args)?;
+            if state
+                .mount_identity
+                .as_ref()
+                .is_some_and(|identity| root.identity() != identity)
+            {
+                return Err(RuntimeError::IdentityUnverified);
+            }
+        }
+        if !scoped && !command_matches && !rc_matches {
             if snapshot.arguments.is_some() {
                 self.remove_state(server_id)?;
                 return Err(RuntimeError::PidReused);
@@ -615,16 +750,24 @@ impl<'a> MountRuntime<'a> {
         }
 
         if rc_matches {
-            let quit = self.rc.quit(&state);
-            if expected.is_some() {
+            let quit = self.rc.quit(state);
+            if scoped {
                 quit.map_err(RuntimeError::Process)?;
             }
+        } else if scoped
+            && (!self.mountpoints.is_unmounted(&state.mountpoint)
+                || !self
+                    .processes
+                    .signal_verified(state, self.windows, false)
+                    .map_err(RuntimeError::Process)?)
+        {
+            return Err(RuntimeError::IdentityUnverified);
         }
-        self.wait_for_exit(&state, self.options.stop_timeout);
+        self.wait_for_exit(state, self.options.stop_timeout);
         // Link rollback acts only through the original authenticated control endpoint.
-        if expected.is_none() && self.processes.snapshot(state.pid).is_some() {
-            let _ = self.stop_if_owned(&state);
-            self.wait_for_exit(&state, self.options.stop_timeout);
+        if !scoped && self.processes.snapshot(state.pid).is_some() {
+            let _ = self.stop_if_owned(state);
+            self.wait_for_exit(state, self.options.stop_timeout);
         }
         if self.processes.snapshot(state.pid).is_some() {
             return Err(RuntimeError::Process(format!(
@@ -636,8 +779,10 @@ impl<'a> MountRuntime<'a> {
         while self.mountpoints.is_ready(&state.mountpoint) && Instant::now() < deadline {
             std::thread::sleep(self.options.poll_interval);
         }
-        if self.mountpoints.is_ready(&state.mountpoint) {
-            return Err(RuntimeError::MountpointStillReady(state.mountpoint));
+        if self.mountpoints.is_ready(&state.mountpoint)
+            || (scoped && !self.mountpoints.is_unmounted(&state.mountpoint))
+        {
+            return Err(RuntimeError::MountpointStillReady(state.mountpoint.clone()));
         }
         self.remove_state(server_id)?;
         Ok(())
@@ -684,9 +829,10 @@ impl<'a> MountRuntime<'a> {
         }
     }
 
-    fn wait_until_ready(&self, state: &MountState) -> bool {
+    fn wait_until_ready(&self, state: &mut MountState, scope: Option<(&str, &str)>) -> bool {
         let deadline = Instant::now() + self.options.ready_timeout;
         let mut ready_since = None;
+        let mut first_root = None;
         loop {
             let Some(snapshot) = self.processes.snapshot(state.pid) else {
                 return false;
@@ -700,21 +846,40 @@ impl<'a> MountRuntime<'a> {
                 .is_some_and(|arguments| argv_matches_state(arguments, state, self.windows));
             if !arguments_match {
                 ready_since = None;
+                first_root = None;
                 if Instant::now() >= deadline {
                     return false;
                 }
                 std::thread::sleep(self.options.poll_interval);
                 continue;
             }
-            let ready = self.rc.process_id(state) == Ok(state.pid)
-                && self.mountpoints.is_ready(&state.mountpoint);
+            let mounted = self.mountpoints.is_ready(&state.mountpoint);
+            if let Some((device, volume)) = scope
+                && mounted
+                && first_root.is_none()
+            {
+                first_root = self
+                    .mountpoints
+                    .open_directory_root(state, device, volume)
+                    .ok();
+            }
+            let ready = mounted && self.rc.process_id(state) == Ok(state.pid);
             if ready {
                 let since = ready_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= self.options.ready_stable_for {
+                    if let (Some(first), Some((device, volume))) = (first_root, scope)
+                        && let Ok(current) =
+                            self.mountpoints.open_directory_root(state, device, volume)
+                        && current.identity() == first.identity()
+                        && self.processes.snapshot(state.pid).as_ref() == Some(&snapshot)
+                    {
+                        state.mount_identity = Some(current.identity().clone());
+                    }
                     return true;
                 }
             } else {
                 ready_since = None;
+                first_root = None;
             }
             if Instant::now() >= deadline {
                 return false;
@@ -1022,6 +1187,38 @@ mod tests {
         ready: RefCell<bool>,
     }
 
+    #[derive(Default)]
+    struct DirectoryMountpoint {
+        observations: RefCell<VecDeque<PathBuf>>,
+    }
+
+    impl MountpointControl for DirectoryMountpoint {
+        fn prepare(&self, path: &Path) -> Result<(), MountpointError> {
+            fs::create_dir_all(path).unwrap();
+            Ok(())
+        }
+
+        fn is_ready(&self, path: &Path) -> bool {
+            path.is_dir()
+        }
+
+        fn is_unmounted(&self, path: &Path) -> bool {
+            !self.is_ready(path)
+        }
+
+        fn open_directory_root(
+            &self,
+            state: &MountState,
+            _: &str,
+            _: &str,
+        ) -> std::io::Result<MountedRoot> {
+            let observed = self.observations.borrow_mut().pop_front();
+            crate::mounted_directory::open_test_directory(
+                observed.as_deref().unwrap_or(&state.mountpoint),
+            )
+        }
+    }
+
     struct PanicRc;
 
     impl RcControl for PanicRc {
@@ -1075,6 +1272,7 @@ mod tests {
             process_started_at: Some(100),
             rclone: PathBuf::from("rclone"),
             mount_backend: crate::MountBackend::Fuse,
+            mount_identity: None,
         };
         (
             state,
@@ -1193,26 +1391,46 @@ mod tests {
             pid: Ok(42),
             quit_calls: RefCell::new(0),
         };
-        let mountpoint = FakeMountpoint {
-            ready: RefCell::new(true),
-        };
+        let mountpoint = DirectoryMountpoint::default();
         let runtime =
             MountRuntime::new(&paths, &processes, &rc, &mountpoint).with_options(options());
-        let current = runtime
-            .mount_with_binding(
+        let mount = |path: &Path| {
+            runtime.mount_with_binding(
                 MountRequest {
                     server: &server,
                     settings: &Settings::default(),
                     rclone: Path::new("rclone"),
-                    mountpoint: &mnt,
+                    mountpoint: path,
                     cache_dir: &temp.path().join(&access.cache_key),
                 },
                 Some(&access),
             )
-            .unwrap();
+        };
+        let other_volume = temp.path().join("another-volume");
+        fs::create_dir(&other_volume).unwrap();
+        assert!(matches!(
+            mount(&other_volume),
+            Err(RuntimeError::MountpointReserved(_))
+        ));
+        assert_eq!(*processes.spawn_calls.borrow(), 0);
+        let current = mount(&mnt).unwrap();
         let mut argv = vec!["rclone".to_owned()];
         argv.extend(processes.spawned_arguments.borrow().iter().cloned());
         assert_eq!(argv.last().unwrap(), "--read-only");
+        let option = |flag: &str| argv.windows(2).find(|args| args[0] == flag).unwrap()[1].as_str();
+        let instance = Uuid::parse_str(option("--devname")).unwrap();
+        if runtime.platform == MountPlatform::Macos {
+            assert_eq!(
+                option("--volname"),
+                format!(
+                    "{} [{:016x}]",
+                    server.display_name(),
+                    instance.as_u64_pair().0
+                )
+            );
+        } else {
+            assert_eq!(option("--volname"), server.display_name());
+        }
         let mut snapshot = configparser::ini::Ini::new_cs();
         snapshot.load(&argv[2]).unwrap();
         assert_eq!(
@@ -1220,16 +1438,91 @@ mod tests {
             Some("true")
         );
         processes.last.borrow_mut().as_mut().unwrap().arguments = Some(argv);
-        let path = runtime
-            .with_directory_mount(&server, &access, &current, |path| {
+        let root_id = runtime
+            .with_directory_mount(&server, &access, &current, |root| {
                 assert!(matches!(
                     FileLock::acquire(&paths.mount_lock(&server.id), Duration::ZERO),
                     Err(StorageError::LockTimeout(_))
                 ));
-                path.to_owned()
+                root.identity().clone()
             })
             .unwrap();
-        assert_eq!(path, mnt);
+        assert_eq!(Some(root_id), current.mount_identity);
+        mountpoint
+            .observations
+            .borrow_mut()
+            .push_back(other_volume.clone());
+        let timeout = RuntimeError::NotReady {
+            log: current.log.clone(),
+            tail: String::new(),
+        };
+        let failed = runtime.failed_start(
+            &current,
+            timeout,
+            Some(&processes.spawned_arguments.borrow()),
+        );
+        assert!(matches!(
+            failed,
+            RuntimeError::DirectoryStartupCleanup { .. }
+        ));
+        assert_eq!(*rc.quit_calls.borrow(), 0);
+        assert!(processes.signals.borrow().is_empty());
+        assert_eq!(
+            runtime.load_state(&server.id).unwrap().as_ref(),
+            Some(&current)
+        );
+        assert!(runtime.directory_config_path(&server.id).exists());
+        mountpoint
+            .observations
+            .borrow_mut()
+            .extend([mnt.clone(), other_volume.clone()]);
+        assert!(matches!(
+            runtime.with_directory_mount(&server, &access, &current, |_| panic!("replaced volume")),
+            Err(RuntimeError::IdentityUnverified)
+        ));
+        let live = processes.last.borrow().clone();
+        processes
+            .snapshots
+            .borrow_mut()
+            .extend([live.clone(), None]);
+        assert!(matches!(
+            runtime.with_directory_mount(&server, &access, &current, |_| panic!("exited process")),
+            Err(RuntimeError::IdentityUnverified)
+        ));
+        *processes.last.borrow_mut() = live;
+        mountpoint
+            .observations
+            .borrow_mut()
+            .push_back(other_volume.clone());
+        assert!(matches!(
+            runtime.unmount_current(&server.id, Some(&current)),
+            Err(RuntimeError::IdentityUnverified)
+        ));
+        let mut legacy = current.clone();
+        legacy.mount_identity = None;
+        runtime.save_state(&legacy).unwrap();
+        assert!(matches!(
+            runtime.directory_mount(&server, &access),
+            Err(RuntimeError::DirectoryRootUnverified)
+        ));
+        let current_process = processes.last.borrow().clone();
+        let mut old_process = current_process.clone().unwrap();
+        let old_argv = old_process.arguments.as_mut().unwrap();
+        let device_flag = old_argv.iter().position(|arg| arg == "--devname").unwrap();
+        old_argv.drain(device_flag..device_flag + 2);
+        *processes.last.borrow_mut() = Some(old_process);
+        assert!(matches!(
+            runtime.directory_mount(&server, &access),
+            Err(RuntimeError::DirectoryRemountRequired)
+        ));
+        *processes.last.borrow_mut() = current_process;
+        runtime.save_state(&current).unwrap();
+        mountpoint
+            .observations
+            .borrow_mut()
+            .extend([mnt.clone(), other_volume]);
+        assert!(runtime.wait_until_ready(&mut legacy, Some(("device", server.display_name()))));
+        assert!(legacy.mount_identity.is_none());
         let write = DirectoryMountConfig::new(&server, &trust, false).unwrap();
         assert!(matches!(
             runtime.directory_mount(&server, &write),

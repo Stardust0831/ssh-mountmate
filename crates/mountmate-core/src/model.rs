@@ -660,6 +660,8 @@ pub struct MountState {
     pub rclone: PathBuf,
     #[serde(default = "default_mount_backend")]
     pub mount_backend: MountBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_identity: Option<crate::mounted_directory::MountIdentity>,
 }
 
 #[cfg(test)]
