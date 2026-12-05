@@ -34,7 +34,7 @@ impl SaiDirectory {
     pub fn from_uri(uri: &str) -> Result<Self, InvalidSaiDirectory> {
         // Check the literal endpoint too: a URL parser may otherwise remove
         // control characters, empty credentials or dot segments before validation.
-        if !uri.starts_with("ssh-mountmate://open?")
+        if !(uri.starts_with("ssh-mountmate://open?") || uri.starts_with("ssh-mountmate://open/?"))
             || uri.ends_with(' ')
             || uri.chars().any(char::is_control)
         {
@@ -183,10 +183,12 @@ mod tests {
 
     #[test]
     fn accepts_exact_named_coordinates_and_decodes_once() {
-        let target = SaiDirectory::from_uri(&format!(
-            "ssh-mountmate://open?subpath=caf%C3%A9%2Fteam+%2B+%252F&root={ROOT}&site=site-a"
-        ))
-        .unwrap();
+        let query = format!("subpath=caf%C3%A9%2Fteam+%2B+%252F&root={ROOT}&site=site-a");
+        let target = SaiDirectory::from_uri(&format!("ssh-mountmate://open?{query}")).unwrap();
+        assert_eq!(
+            SaiDirectory::from_uri(&format!("ssh-mountmate://open/?{query}")).unwrap(),
+            target
+        );
         assert_eq!(target.site_id(), "site-a");
         assert_eq!(target.root(), ROOT);
         assert_eq!(target.subpath(), "caf\u{e9}/team + %2F");
@@ -210,7 +212,9 @@ mod tests {
         for template in [
             "ssh-mountmate://guest@open?site=s&root=ROOT&subpath=",
             "ssh-mountmate://open:22?site=s&root=ROOT&subpath=",
-            "ssh-mountmate://open/?site=s&root=ROOT&subpath=",
+            "ssh-mountmate://elsewhere/?site=s&root=ROOT&subpath=",
+            "ssh-mountmate://open//?site=s&root=ROOT&subpath=",
+            "ssh-mountmate://open/folder/../?site=s&root=ROOT&subpath=",
             "ssh-mountmate://open?site=s&root=ROOT&subpath=#",
             "ssh-mountmate://open?site=s&root=ROOT&subpath=&host=elsewhere",
             "ssh-mountmate://open?site=s&root=ROOT&subpath=&token=x",
