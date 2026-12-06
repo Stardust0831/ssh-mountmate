@@ -1,6 +1,10 @@
-use crate::{i18n::Locale, sai_directory_open, sai_setup};
-use iced::widget::{button, column, container, row, text};
-use iced::{Element, Fill, Task};
+use crate::i18n::Locale;
+use crate::ui::components::{StatusTone, hairline, sai_micro_badge, status_dot};
+use crate::ui::svg_icons::{Icon, IconTone, icon, sai_mountmate_logo};
+use crate::ui::theme;
+use crate::{sai_directory_open, sai_setup};
+use iced::widget::{Space, button, column, container, row, text};
+use iced::{Center, Element, Fill, Length, Task};
 use mountmate_core::{paths::AppPaths, sai_directory::SaiDirectory};
 use mountmate_platform::DirectoryDispatch;
 use mountmate_sai::{Client, Error, Login, Session};
@@ -267,71 +271,210 @@ impl State {
         Task::none()
     }
 
-    pub(super) fn view(&self, locale: Locale) -> Option<Element<'_, Message>> {
+    pub(super) fn view(&self, locale: Locale, dark: bool) -> Option<Element<'_, Message>> {
         let tr = |en, zh| if locale == Locale::English { en } else { zh };
-        let mut content =
-            column![text(tr("Open SAI directory", "打开 SAI 目录")).size(22)].spacing(14);
         let id = self.generation;
+
+        if self.notice.is_none()
+            && matches!(
+                self.request.as_ref().map(|request| &request.phase),
+                Some(Phase::EditorLogin(_))
+            )
+        {
+            let banner = container(
+                row![
+                    sai_micro_badge(),
+                    status_dot(StatusTone::Busy),
+                    text(tr(
+                        "Directory will open after sign-in.",
+                        "登录后将打开目录。"
+                    ))
+                    .size(13),
+                    Space::new().width(Fill),
+                    button(
+                        text(tr("Cancel directory open", "取消打开"))
+                            .size(12)
+                            .font(theme::font_medium()),
+                    )
+                    .padding([5, 12])
+                    .style(theme::button_secondary)
+                    .on_press(Message::Cancel(id)),
+                ]
+                .spacing(10)
+                .align_y(Center),
+            )
+            .padding([10, 16])
+            .width(Fill)
+            .style(theme::subtle_panel);
+
+            return Some(column![banner, hairline()].width(Fill).into());
+        }
+
+        let brand_logo = container(sai_mountmate_logo(36.0, dark))
+            .width(Length::Fixed(44.0))
+            .height(Length::Fixed(44.0))
+            .center_x(Length::Fixed(44.0))
+            .center_y(Length::Fixed(44.0))
+            .style(|t| theme::logo_tile(t, 10.0));
+
+        let header = row![
+            brand_logo,
+            column![
+                text(tr("Open SAI directory", "打开 SAI 目录"))
+                    .size(17)
+                    .font(theme::font_semibold()),
+                text(tr("SAI Parallel Storage", "SAI 超算存储"))
+                    .size(12)
+                    .style(theme::text_muted),
+            ]
+            .spacing(2),
+        ]
+        .spacing(12)
+        .align_y(Center);
+
+        let mut content = column![header, hairline()].spacing(14);
+
         if let Some(notice) = &self.notice {
-            let detail = match notice {
-                Ok(()) => tr("Directory opened.", "已打开目录。"),
-                Err(error) => error.as_str(),
-            };
-            let mut actions =
-                row![button(tr("Close", "关闭")).on_press(Message::Dismiss(id))].spacing(8);
+            match notice {
+                Ok(()) => {
+                    content = content.push(
+                        row![
+                            icon(Icon::Check, 16.0, IconTone::Success),
+                            text(tr("Directory opened.", "已打开目录。"))
+                                .size(13)
+                                .font(theme::font_medium()),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                    );
+                }
+                Err(error) => {
+                    content = content.push(
+                        container(text(error.as_str()).size(13).style(theme::text_danger))
+                            .padding([10, 12])
+                            .width(Fill)
+                            .style(theme::error_callout),
+                    );
+                }
+            }
+            let mut actions = row![
+                button(
+                    text(tr("Close", "关闭"))
+                        .size(13)
+                        .font(theme::font_medium()),
+                )
+                .padding([7, 16])
+                .style(theme::button_primary)
+                .on_press(Message::Dismiss(id)),
+            ]
+            .spacing(8)
+            .align_y(Center);
             if self.session.is_some() {
                 actions = actions.push(
-                    button(tr("Sign out of SAI", "退出 SAI 登录")).on_press(Message::SignOut(id)),
+                    button(
+                        text(tr("Sign out of SAI", "退出 SAI 登录"))
+                            .size(13)
+                            .font(theme::font_medium()),
+                    )
+                    .padding([7, 12])
+                    .style(theme::button_ghost)
+                    .on_press(Message::SignOut(id)),
                 );
             }
-            content = content.push(text(detail)).push(actions);
+            content = content.push(actions);
         } else {
+            let mut actions = row![].spacing(8).align_y(Center);
             match &self.request.as_ref()?.phase {
-                Phase::EditorLogin(_) => {
-                    return Some(
+                Phase::EditorLogin(_) => unreachable!("handled above"),
+                Phase::Starting => {
+                    content = content.push(
                         row![
-                            text(tr(
-                                "Directory will open after sign-in.",
-                                "登录后将打开目录。"
-                            )),
-                            button(tr("Cancel directory open", "取消打开"))
-                                .on_press(Message::Cancel(id)),
+                            status_dot(StatusTone::Busy),
+                            text(tr("Starting sign-in…", "正在发起登录…"))
+                                .size(13)
+                                .style(theme::text_secondary),
                         ]
-                        .spacing(12)
-                        .padding(10)
-                        .align_y(iced::Center)
-                        .into(),
+                        .spacing(8)
+                        .align_y(Center),
                     );
                 }
-                Phase::Starting => {
-                    content = content.push(text(tr("Starting sign-in…", "正在发起登录…")))
-                }
                 Phase::Opening => {
-                    content = content.push(text(tr("Opening directory…", "正在打开目录…")))
+                    content = content.push(
+                        row![
+                            status_dot(StatusTone::Busy),
+                            text(tr("Opening directory…", "正在打开目录…"))
+                                .size(13)
+                                .style(theme::text_secondary),
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                    );
                 }
                 Phase::Authorizing(login) => {
-                    content = content.push(text(tr(
-                        "Sign in to SAI in your browser.",
-                        "请在浏览器登录 SAI。",
-                    )));
-                    if self.browser_failed || !login.has_complete_verification_url() {
-                        content = content
-                            .push(text(login.manual_verification_url()))
-                            .push(text(login.user_code()).size(22));
-                    }
                     content = content.push(
-                        button(tr("Open sign-in page", "打开登录页"))
-                            .on_press(Message::Browser(id)),
+                        text(tr(
+                            "Sign in to SAI in your browser.",
+                            "请在浏览器登录 SAI。",
+                        ))
+                        .size(13)
+                        .style(theme::text_secondary),
+                    );
+                    if self.browser_failed || !login.has_complete_verification_url() {
+                        let manual_card = container(
+                            column![
+                                text(login.manual_verification_url())
+                                    .size(12)
+                                    .style(theme::text_secondary),
+                                text(login.user_code())
+                                    .size(20)
+                                    .font(theme::font_mono_semibold()),
+                            ]
+                            .spacing(6),
+                        )
+                        .padding([10, 14])
+                        .width(Fill)
+                        .style(theme::subtle_panel);
+                        content = content.push(manual_card);
+                    }
+                    actions = actions.push(
+                        button(
+                            text(tr("Open sign-in page", "打开登录页"))
+                                .size(13)
+                                .font(theme::font_medium()),
+                        )
+                        .padding([7, 16])
+                        .style(theme::button_primary)
+                        .on_press(Message::Browser(id)),
                     );
                 }
             }
-            content = content.push(button(tr("Cancel", "取消")).on_press(Message::Cancel(id)));
+            actions = actions.push(
+                button(
+                    text(tr("Cancel", "取消"))
+                        .size(13)
+                        .font(theme::font_medium()),
+                )
+                .padding([7, 14])
+                .style(theme::button_secondary)
+                .on_press(Message::Cancel(id)),
+            );
+            content = content.push(actions);
         }
+
+        let card = container(content)
+            .padding(24)
+            .max_width(480)
+            .width(Fill)
+            .style(theme::card);
+
         Some(
-            container(content.max_width(560))
+            container(card)
                 .padding(24)
+                .width(Fill)
+                .height(Fill)
                 .center_x(Fill)
                 .center_y(Fill)
+                .style(theme::canvas)
                 .into(),
         )
     }

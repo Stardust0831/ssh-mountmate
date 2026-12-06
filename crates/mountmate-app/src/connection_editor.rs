@@ -14,6 +14,7 @@ pub struct ConnectionEditor {
     pub import_loading: bool,
     pub import_plan: Option<SshImportPlan>,
     pub import_actions: Vec<ImportAction>,
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
