@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-SSH MountMate release builds bundle rclone v1.74.4 rebuilt from source with the SFTP and Lustre quota patches in `patches/`, including advisory quota reporting for mounted filesystems.
+SSH MountMate release builds bundle rclone v1.74.4 rebuilt from source with the SFTP and Lustre quota patches in `patches/`.
 
 The complete generated inventory and license text for every Rust crate linked on the six release
 targets is available in `licenses/RUST-THIRD-PARTY.txt`. CI regenerates it from `Cargo.lock` with

@@ -36,12 +36,9 @@ select and copy text, or clear the history. Scrolling or selecting text pauses t
 enable **Follow** to catch up. Errors and warnings reopen a collapsed log and highlight the latest
 message. Per-connection mount logs remain available for detailed rclone diagnostics.
 
-Lustre project quotas are shown as **quota snapshots**. They can lag elastic storage allowances
-or differ from the quota that actually governs SFTP writes. Bundled rclone therefore reports
-unknown capacity to file managers for these mounts, using its standard virtual 1 PiB free-space
-placeholder, so a snapshot cannot prevent an upload before it reaches the server. This number
-is not a storage entitlement. MountMate retains the reported quota and actual usage, including
-usage above the reported limit; remote write failures and local VFS cache limits still apply.
+Lustre project quotas report the directory's hard quota limit and actual usage to both MountMate
+and the system file manager, while MountMate also shows soft limits and inode usage when available.
+Directories without a project hard limit fall back to standard filesystem capacity reporting.
 Remount existing connections after upgrading to use this behavior.
 
 ## Multiple mount points per connection
